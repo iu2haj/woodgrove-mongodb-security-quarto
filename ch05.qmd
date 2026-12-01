@@ -1,0 +1,123 @@
+# User Profile Restriction, Granular RBAC, and Read-Only Views {#sec-ch05}
+
+## Danger of Built-In Roles and RBAC Matrix {#sec-ch05-matrix}
+
+Granting default roles like `readWrite` violates the Principle of Least Privilege (PoLP). Application services must be constrained strictly to their functional domains.
+
+| Service / Role Identity | `customers` | `health_profiles` | `payment_methods` | `contracts` |
+| :--- | :--- | :--- | :--- | :--- |
+| `role_kyc_service` | Read / Write | No Access | No Access | Read Only |
+| `role_underwriter_health` | Read Only | Read / Write | No Access | Read Only |
+| `role_billing_sepa` | Read Only | No Access | Read / Write | Read Only |
+| `role_callcenter_ro` | Read Only (View) | No Access | No Access | No Access |
+
+## Creating Custom Roles in MongoDB Enterprise {#sec-ch05-roles}
+
+Execute granular role definition via `mongosh`:
+
+```javascript
+use admin;
+
+// 1. Create KYC Service Role
+db.createRole({
+  role: "role_kyc_service",
+  privileges: [
+    { resource: { db: "woodgrove_insurance", collection: "customers" }, actions: ["find", "insert", "update"] },
+    { resource: { db: "woodgrove_insurance", collection: "contracts" }, actions: ["find"] }
+  ],
+  roles: []
+});
+
+// 2. Assign Granular Role to Python X.509 User
+db.getSiblingDB("$external").grantRolesToUser(
+  "C=US,ST=FL,L=Miami,O=Woodgrove Insurance,OU=KYC Microservice,CN=svc-kyc-python",
+  [ { role: "role_kyc_service", db: "admin" } ]
+);
+
+// Revoke generic administrative or broad access roles
+db.getSiblingDB("$external").revokeRolesFromUser(
+  "C=US,ST=FL,L=Miami,O=Woodgrove Insurance,OU=KYC Microservice,CN=svc-kyc-python",
+  [ { role: "readWrite", db: "woodgrove_insurance" } ]
+);
+```
+
+## Field-Level Restriction: Read-Only Views {#sec-ch05-views}
+
+To prevent call center operators from viewing sensitive PII (such as full tax IDs or income), we construct an aggregation view that masks sensitive attributes:
+
+```javascript
+use woodgrove_insurance;
+
+db.createView(
+  "v_customers_callcenter",
+  "customers",
+  [
+    {
+      $project: {
+        _id: 1,
+        first_name: 1,
+        last_name: 1,
+        phone: 1,
+        email_domain: { $arrayElemAt: [{ $split: ["$email", "@"] }, 1] },
+        tax_id_masked: { $concat: ["XXXXXX-", { $substrCP: ["$tax_id", 10, 6] }] }
+      }
+    }
+  ]
+);
+
+use admin;
+db.createRole({
+  role: "role_callcenter_ro",
+  privileges: [
+    { resource: { db: "woodgrove_insurance", collection: "v_customers_callcenter" }, actions: ["find"] }
+  ],
+  roles: []
+});
+```
+
+::: {.callout-note title="MongoDB Atlas Equivalent"}
+Custom roles and database aggregation views created via `mongosh` are fully portable to Atlas. Atlas additionally provides UI-based RBAC management and integration with Cloud KMS for automated key management.
+:::
+
+## Verification Lab: Red Team vs. Blue Team {#sec-ch05-lab}
+
+`verify_rbac_isolation.py`:
+
+```python
+from pymongo import MongoClient
+from pymongo.errors import OperationFailure
+
+CLIENT_PEM = "python-client.pem"
+CA_FILE = "woodgrove-ca.crt"
+
+client = MongoClient(
+    "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
+    tls=True,
+    tlsCertificateKeyFile=CLIENT_PEM,
+    tlsCAFile=CA_FILE
+)
+db = client["woodgrove_insurance"]
+
+print("[*] Testing KYC Microservice collection authorization boundaries...")
+
+# Authorized action
+try:
+    doc = db.customers.find_one()
+    print("[+] PASS: Authorized read on 'customers' succeeded.")
+except OperationFailure as e:
+    print(f"[-] FAIL: Authorized read blocked: {e}")
+
+# Unauthorized action (Accessing Health Data)
+try:
+    db.health_profiles.find_one()
+    print("[-] FAIL: Unauthorized access to 'health_profiles' succeeded!")
+except OperationFailure:
+    print("[+] PASS: Read access to 'health_profiles' successfully blocked by RBAC.")
+
+# Unauthorized action (Deleting records)
+try:
+    db.customers.delete_one({"_id": "non-existent"})
+    print("[-] FAIL: Unauthorized delete on 'customers' succeeded!")
+except OperationFailure:
+    print("[+] PASS: Delete access on 'customers' successfully blocked by RBAC.")
+```

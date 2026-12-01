@@ -1,0 +1,52 @@
+# Database and Collection Anonymization {#sec-ch09}
+
+## Security through Obscurity as Defense in Depth {#sec-ch09-obscurity}
+
+Exposing intuitive collection names (`customers`, `payment_methods`, `health_profiles`) simplifies automated reconnaissance by threat actors following initial access. Obfuscating namespace identifiers forces attackers to manually inspect and infer collection schemas, delaying automated exfiltration.
+
+| Plaintext Name | Obfuscated Namespace Identifier | Cryptographic Mapping Token |
+| :--- | :--- | :--- |
+| `woodgrove_insurance` | `db_wg_9f4a` | `e83c21a4` |
+| `customers` | `c_01_a8` | `9b11e2f3` |
+| `health_profiles` | `c_02_f3` | `3c88a701` |
+| `payment_methods` | `c_03_b1` | `7a99b244` |
+| `contracts` | `c_04_d9` | `1d66f582` |
+| `v_customers_callcenter` | `v_01_cc` | `0f22e891` |
+
+## Application Mapping Layer Architecture {#sec-ch09-mapper}
+
+`namespace_mapper.py`:
+
+```python
+from cryptography.fernet import Fernet
+
+class SecureNamespaceMapper:
+    def __init__(self, key: bytes = None):
+        self.key = key or Fernet.generate_key()
+        self.cipher = Fernet(self.key)
+        self.map = {
+            "woodgrove_insurance": "db_wg_9f4a",
+            "customers": "c_01_a8",
+            "health_profiles": "c_02_f3",
+            "payment_methods": "c_03_b1",
+            "contracts": "c_04_d9"
+        }
+        self.reverse_map = {v: k for k, v in self.map.items()}
+
+    def get_collection_alias(self, canonical_name: str) -> str:
+        return self.map.get(canonical_name, canonical_name)
+
+    def resolve_canonical_name(self, alias: str) -> str:
+        return self.reverse_map.get(alias, alias)
+
+# Global Instance Initializer
+mapper = SecureNamespaceMapper()
+```
+
+::: {.callout-note title="MongoDB Atlas Equivalent"}
+Database and collection renaming applies at the logical layer and is fully supported in Atlas. Database access controls must be aligned with obfuscated namespace identifiers in deployment automation scripts.
+:::
+
+## Red Team vs. Blue Team Verification {#sec-ch09-verify}
+
+Running automated exfiltration tools (such as `redteam_exfil.py` from @sec-ch02) against the obfuscated cluster produces generic namespace lists (`db_wg_9f4a.c_01_a8`). Automated tools targeting known table signatures fail to flag or locate high-value target databases without detailed manual inspection.

@@ -1,0 +1,63 @@
+project:
+  type: book
+  output-dir: _book
+
+book:
+  title: "Hardening MongoDB Enterprise"
+  subtitle: "A Practical Guide to Securing an Insurance and Pension Database — Woodgrove Insurance Case Study"
+  author: "Security Engineering & DevSecOps"
+  date: "2026-11-30"
+  chapters:
+    - index.qmd
+    - acronyms.qmd
+    - part: "Part I — Foundations, Threat Modeling, and Perimeter"
+      chapters:
+        - ch01.qmd
+        - ch02.qmd
+        - ch03.qmd
+    - part: "Part II — Identity, Access, and Isolation"
+      chapters:
+        - ch04.qmd
+        - ch05.qmd
+    - part: "Part III — Application-Level Cryptography and Data Protection"
+      chapters:
+        - ch06.qmd
+        - ch07.qmd
+        - ch08.qmd
+    - part: "Part IV — Structural Obfuscation and Anonymization"
+      chapters:
+        - ch09.qmd
+        - ch10.qmd
+    - part: "Part V — Performance, Benchmarking, and Trade-offs"
+      chapters:
+        - ch11.qmd
+        - ch12.qmd
+    - part: "Part VI — Observability, Auditing, and Proactive Response"
+      chapters:
+        - ch13.qmd
+        - ch14.qmd
+        - ch15.qmd
+  appendices:
+    - analytical-index.qmd
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    code-copy: true
+    number-sections: true
+  pdf:
+    documentclass: book
+    papersize: a4
+    toc: true
+    number-sections: true
+    colorlinks: true
+    geometry:
+      - top=25mm
+      - bottom=25mm
+      - left=25mm
+      - right=25mm
+  epub:
+    toc: true
+    number-sections: true

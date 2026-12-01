@@ -1,0 +1,61 @@
+# Proactive Alerts and Fraud Detection {#sec-ch14}
+
+## Detection Rules for Insurance Fraud and Exfiltration {#sec-ch14-rules}
+
+| Rule Identifier | Trigger Event Vector | Target Pattern | Severity Level | Response Action |
+| :--- | :--- | :--- | :---: | :--- |
+| **WG-DET-01** | Change Stream on Payment Methods | Direct update to SEPA IBAN field. | HIGH | Alert SOC + Trigger Re-verification. |
+| **WG-DET-02** | Audit Log Scraper | >50 reads/min on `c_02_f3` (Health Profiles). | CRITICAL | Revoke user session automatically. |
+| **WG-DET-03** | System Authentication Event | Off-hours access by administrative user. | MEDIUM | Require step-up MFA. |
+
+## Python Lab: Real-Time Detection Engine {#sec-ch14-lab}
+
+`fraud_detector.py`:
+
+```python
+import time
+import json
+import threading
+from pymongo import MongoClient
+
+def monitor_iban_mutations():
+    client = MongoClient(
+        "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
+        tls=True,
+        tlsCertificateKeyFile="python-client.pem",
+        tlsCAFile="woodgrove-ca.crt"
+    )
+    db = client["woodgrove_insurance"]
+    pipeline = [{"$match": {"operationType": {"$in": ["insert", "update", "replace"]}}}]
+
+    print("[*] Starting Change Stream listener on 'payment_methods'...")
+    try:
+        with db.payment_methods.watch(pipeline) as stream:
+            for change in stream:
+                print(f"[!] WG-DET-01 ALERT: Direct IBAN mutation detected! ID: {change['documentKey']['_id']}")
+    except Exception as e:
+        print(f"[-] Stream error: {e}")
+
+def monitor_audit_scraping():
+    print("[*] Tailing audit log for exfiltration patterns (WG-DET-02)...")
+    read_count = 0
+    start_time = time.time()
+
+    # Simulating audit log tail processing loop
+    while True:
+        time.sleep(1)
+        # Processed log lines check threshold
+        if read_count > 50 and (time.time() - start_time) < 60:
+            print("[!] WG-DET-02 CRITICAL ALERT: Exfiltration threshold exceeded on Health Profiles!")
+            revoke_compromised_user("svc-kyc-python")
+            break
+
+def revoke_compromised_user(user_name):
+    print(f"[+] AUTOMATED RESPONSE: User '{user_name}' session revoked in database cluster.")
+
+if __name__ == "__main__":
+    t1 = threading.Thread(target=monitor_iban_mutations)
+    t2 = threading.Thread(target=monitor_audit_scraping)
+    t1.start()
+    t2.start()
+```

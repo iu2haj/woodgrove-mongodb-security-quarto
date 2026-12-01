@@ -1,0 +1,99 @@
+# Asymmetric Encryption of Identity Data and Crypto-Shredding {#sec-ch08}
+
+## Separating Data Collection (Front-End) from Reading (Back-Office) {#sec-ch08-sep}
+
+To protect sensitive onboarding data, Woodgrove Insurance implements asymmetric hybrid encryption (`RSA-OAEP-4096` + `AES-256-GCM`):
+
+- **Web Front-End / KYC Ingestion:** Holds *only* the RSA Public Key. It encrypts sensitive identity fields before storage. Even a total compromise of the web application server does not allow reading stored historical data.
+- **Back-Office Underwriting:** Holds the RSA Private Key inside a secure Hardware Security Module (HSM) or dedicated KMS service to perform authorized decryption.
+
+```text
++-----------------------------------------------------------------------------------+
+|                        ASYMMETRIC ARCHITECTURE ISOLATION                          |
++-----------------------------------------------------------------------------------+
+|                                                                                   |
+|  [ Web Front-End Portal ] --- Encrypts with RSA Public Key ---> [ MongoDB Storage]|
+|  (Cannot Decrypt Historical Data)                                      |          |
+|                                                                        |          |
+|  [ Back-Office Underwriter ] <--- Decrypts with RSA Private Key -------+          |
+|  (HSM / Secure KMS)                                                               |
+|                                                                                   |
++-----------------------------------------------------------------------------------+
+```
+
+## Right to Erasure (GDPR Art. 17) and Crypto-Shredding {#sec-ch08-shredding}
+
+Under GDPR Art. 17, personal data must be permanently erased upon customer request. In systems using append-only or immutable Write Once Read Many (WORM) backup snapshots, modifying or deleting individual document records within historic compressed backups is technically infeasible.
+
+**Crypto-Shredding Mechanism:** Each customer's sensitive data is encrypted using a unique, dedicated Data Encryption Key (DEK). When a customer exercises their Right to Erasure, the organization destroys their specific DEK from the Key Vault. The encrypted data residing in database backups remains untouched but becomes mathematically impossible to decrypt, satisfying regulatory erasure requirements.
+
+## Python Lab: Hybrid Encryption with `cryptography` and PyMongo {#sec-ch08-lab}
+
+`asymmetric_kyc.py`:
+
+```python
+import os
+from cryptography.hazmat.primitives.asymmetric import rsa, padding
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from pymongo import MongoClient
+
+# 1. Key Generation Setup (Public key for web tier, Private key for back-office)
+private_key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+public_key = private_key.public_key()
+
+# 2. Encrypt Function (Executed by Web Portal using Public Key)
+def encrypt_identity_frontend(public_key, plaintext_bytes: bytes) -> dict:
+    session_key = AESGCM.generate_key(bit_length=256)
+    aesgcm = AESGCM(session_key)
+    nonce = os.urandom(12)
+    ciphertext = aesgcm.encrypt(nonce, plaintext_bytes, None)
+
+    wrapped_session_key = public_key.encrypt(
+        session_key,
+        padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+    )
+    return {
+        "wrapped_key": wrapped_session_key,
+        "nonce": nonce,
+        "ciphertext": ciphertext
+    }
+
+# 3. Decrypt Function (Executed by Back-Office using Private Key)
+def decrypt_identity_backoffice(private_key, encrypted_payload: dict) -> bytes:
+    session_key = private_key.decrypt(
+        encrypted_payload["wrapped_key"],
+        padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+    )
+    aesgcm = AESGCM(session_key)
+    return aesgcm.decrypt(encrypted_payload["nonce"], encrypted_payload["ciphertext"], None)
+
+# 4. Storage Flow Execution
+if __name__ == "__main__":
+    sensitive_data = b"CONFIDENTIAL_KYC_PASSPORT_998877"
+    payload = encrypt_identity_frontend(public_key, sensitive_data)
+
+    client = MongoClient(
+        "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
+        tls=True,
+        tlsCertificateKeyFile="python-client.pem",
+        tlsCAFile="woodgrove-ca.crt"
+    )
+
+    client.woodgrove_insurance.asymmetric_kyc.insert_one({
+        "_id": "kyc-record-101",
+        "encrypted_data": payload
+    })
+
+    # Read & Decrypt verification
+    doc = client.woodgrove_insurance.asymmetric_kyc.find_one({"_id": "kyc-record-101"})
+    decrypted = decrypt_identity_backoffice(private_key, doc["encrypted_data"])
+    print(f"[+] Decrypted Back-Office Record: {decrypted.decode('utf-8')}")
+```
+
+## Red Team vs. Blue Team: Compromised Web Portal {#sec-ch08-verify}
+
+In an attack scenario where an adversary achieves Remote Code Execution (RCE) on the web portal application server:
+
+- **Attacker Action:** Scans application memory and disk for cryptographic credentials. Finds only the RSA Public Key.
+- **Result:** The attacker can encrypt new bogus records but cannot decrypt historical customer identity data stored in the database or legacy backup files.

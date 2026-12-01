@@ -1,0 +1,100 @@
+# Queryable Encryption (QE) for Health and Income Data {#sec-ch07}
+
+## Limits of CSFLE and QE Architecture {#sec-ch07-arch}
+
+While CSFLE supports deterministic equality checks, it cannot perform range operations (`$gt`, `$lt`, `$gte`, `$lte`) on encrypted values without exposing plaintext to the server. Queryable Encryption (QE) addresses this by introducing expressive queries on randomized encrypted data using state-of-the-art fast searchable encryption schemes.
+
+QE maintains internal metadata collections alongside the main data collection:
+
+- `enxcol_*.esc`: Encrypted Search Collection (encodes search tokens).
+- `enxcol_*.ecoc`: Encrypted Offset Collection (maintains state mapping).
+
+## Designing QE Fields for Woodgrove Insurance {#sec-ch07-design}
+
+For Woodgrove Insurance, we configure Queryable Encryption for three sensitive data attributes:
+
+1. **Income / RAL:** Range queries (`$gte`, `$lte`) to evaluate pension plan eligibility without server-side decryption.
+2. **Body Mass Index (BMI):** Range queries to evaluate life insurance underwriting risk tiers.
+3. **Tax ID:** Encrypted equality queries.
+
+## Python Lab: Encrypted Range Queries on Income and BMI {#sec-ch07-lab}
+
+`qe_woodgrove.py`:
+
+```python
+import os
+from pymongo import MongoClient
+from pymongo.encryption import ClientEncryption
+
+KMS_PROVIDERS = {"local": {"key": os.urandom(96)}}
+KEY_VAULT_NS = "encryption.__keyVault"
+
+client = MongoClient(
+    "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
+    tls=True,
+    tlsCertificateKeyFile="python-client.pem",
+    tlsCAFile="woodgrove-ca.crt"
+)
+
+client_encryption = ClientEncryption(KMS_PROVIDERS, KEY_VAULT_NS, client, client.codec_options)
+dek_id = client_encryption.create_data_key("local", key_alt_names=["qe_dek"])
+
+# Define QE Fields Map
+ENCRYPTED_FIELDS_MAP = {
+    "woodgrove_insurance.health_profiles_qe": {
+        "fields": [
+            {
+                "path": "bmi",
+                "bsonType": "double",
+                "keyId": dek_id,
+                "queries": [
+                    {
+                        "queryType": "range",
+                        "min": 10.0,
+                        "max": 60.0,
+                        "precision": 1,
+                        "sparsity": 2
+                    }
+                ]
+            },
+            {
+                "path": "annual_income",
+                "bsonType": "double",
+                "keyId": dek_id,
+                "queries": [
+                    {
+                        "queryType": "range",
+                        "min": 0.0,
+                        "max": 500000.0,
+                        "precision": 0,
+                        "sparsity": 2
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+# Create encrypted collection schema on the database
+client_encryption.create_encrypted_collection(
+    client["woodgrove_insurance"],
+    "health_profiles_qe",
+    ENCRYPTED_FIELDS_MAP["woodgrove_insurance.health_profiles_qe"]
+)
+
+print("[+] Encrypted Queryable collection initialized with Range indexing.")
+```
+
+## Red Team vs. Blue Team: Leakage Comparison (CSFLE vs. QE) {#sec-ch07-leakage}
+
+Comparing query execution traces and WiredTiger page inspections:
+
+| Dimension | Standard CSFLE | Queryable Encryption (QE) |
+| :--- | :--- | :--- |
+| **Equality Query Payload** | Exposes static hash pattern on deterministic fields. | Distinct search tokens generated per query context. |
+| **Range Operations** | Unsupported (requires client-side scan). | Native range evaluation via encrypted index tokens. |
+| **Storage Overhead** | Standard document overhead. | Additional storage for internal `.esc` and `.ecoc` state collections. |
+
+::: {.callout-note title="MongoDB Atlas Equivalent"}
+Atlas manages Queryable Encryption metadata compaction natively. Operators can execute `compactStructuredEncryptionData` on Atlas clusters to optimize state index storage.
+:::

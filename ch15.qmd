@@ -1,0 +1,43 @@
+# Full Simulation: Red Team vs. Blue Team {#sec-ch15}
+
+## Attack Scenario (Kill Chain) {#sec-ch15-killchain}
+
+```text
++-----------------------------------------------------------------------------------+
+|                            SIMULATED ATTACK KILL CHAIN                            |
++-----------------------------------------------------------------------------------+
+|                                                                                   |
+|  [ 1. Network Recon ] -> [ 2. Port Scan ] -> [ 3. Compromise App ]                |
+|                                                      |                            |
+|                                                      v                            |
+|  [ 6. Data Exfiltration ] <- [ 5. Dump Files ] <- [ 4. DB Access ]                |
+|                                                                                   |
++-----------------------------------------------------------------------------------+
+```
+
+| Phase | Red Team Attack Vector | Blue Team Defense Mechanism | Simulation Outcome |
+| :--- | :--- | :--- | :--- |
+| **1. Network Recon** | Sniff port 27017 traffic for raw BSON payloads. | Mutual TLS (mTLS) with internal CA verification. | **BLOCKED:** Traffic encrypted; connections without certificates dropped. |
+| **2. Auth Bypass** | Attempt anonymous connection and default SCRAM logins. | Mandatory X.509 Certificate Authentication. | **BLOCKED:** Connection rejected with `AuthenticationFailed`. |
+| **3. Privilege Escalation** | Compromised microservice executes `dropDatabase()`. | Granular RBAC Role (`role_kyc_service`). | **BLOCKED:** Operation failed with `Unauthorized`. |
+| **4. Data Exfiltration** | Direct `find()` query on customer table. | Client-Side Field Encryption (CSFLE / QE). | **NEUTRALIZED:** Attacker receives opaque `BinData(6)` payloads. |
+| **5. Storage Theft** | Stolen disk snapshot containing WiredTiger `.wt` files. | WiredTiger Encryption at Rest (`AES-256-GCM`). | **NEUTRALIZED:** File blocks unreadable without KMS keys. |
+| **6. Incident Detection** | Automated bulk querying of health documents. | Real-Time Audit Engine (Rule `WG-DET-02`). | **DETECTED:** SOC alerted within 2.1s; user revoked automatically. |
+
+## Operational Appendix: Production Checklist for Woodgrove Insurance {#sec-ch15-checklist}
+
+| Security Verification Domain | Mandatory Production Standard | Verification Method | Status |
+| :--- | :--- | :--- | :---: |
+| **Network Security** | TLS 1.3 enforced; `allowConnectionsWithoutCertificates: false`. | `nmap --script ssl-enum-ciphers` | [ ] PASSED |
+| **Identity & Access** | SCRAM disabled; X.509 microservice auth; human OIDC + MFA. | `mongosh` auth test suite | [ ] PASSED |
+| **Least Privilege** | Zero default administrative roles assigned to application accounts. | Audit of `admin.system.users` | [ ] PASSED |
+| **Encryption at Rest** | WiredTiger `AES-256-GCM` enabled via KMIP / Cloud KMS. | `db.serverStatus().storageEngine` | [ ] PASSED |
+| **Application Protection** | CSFLE / QE implemented on PII, PHI, and IBAN fields. | DB document raw inspect | [ ] PASSED |
+| **Crypto-Shredding** | Per-customer DEK architecture configured for GDPR Art. 17. | Key destruction verification test | [ ] PASSED |
+| **Data Obfuscation** | Collection and field name obfuscation mappings deployed. | Static analysis on BSON payloads | [ ] PASSED |
+| **Audit Logging** | Targeted JSON logging active; remote WORM syslog shipping enabled. | Trigger test audit log event | [ ] PASSED |
+| **Threat Detection** | Change Stream and Audit monitoring daemons active with SOC webhook. | Synthetic attack simulation | [ ] PASSED |
+
+## Conclusion {#sec-ch15-conclusion}
+
+Hardening MongoDB Enterprise requires a comprehensive defense-in-depth model. By combining network-level controls (mTLS), strict authentication (X.509/OIDC), application-level envelope encryption (CSFLE/QE), structural obfuscation, and active real-time observability, Woodgrove Insurance maintains a robust security posture capable of safeguarding sensitive insurance and pension data against modern cyber threats.

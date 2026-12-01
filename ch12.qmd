@@ -1,0 +1,48 @@
+# Optimizing a Hardened Database {#sec-ch12}
+
+## Key Caching (DEK) and Connection Pooling in PyMongo {#sec-ch12-pool}
+
+To minimize cryptographic latency overhead, configure connection pooling and DEK cache expiration explicitly within application drivers:
+
+```python
+from pymongo import MongoClient
+
+# Production Driver Optimization Profile
+optimized_client = MongoClient(
+    "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
+    tls=True,
+    tlsCertificateKeyFile="python-client.pem",
+    tlsCAFile="woodgrove-ca.crt",
+    minPoolSize=10,
+    maxPoolSize=100,
+    maxIdleTimeMS=45000,
+    serverSelectionTimeoutMS=5000
+)
+```
+
+## Optimizing Queryable Encryption (QE) {#sec-ch12-qe}
+
+For fields using Queryable Encryption range indexes, calibrate precision and bounds to restrict state collection growth:
+
+- **Income Range Bounds:** `min: 0`, `max: 500000`, `precision: 0`, `sparsity: 2`.
+- **BMI Range Bounds:** `min: 10.0`, `max: 60.0`, `precision: 1`, `sparsity: 2`.
+
+Periodically execute state compaction commands to reclaim storage space:
+
+```javascript
+db.runCommand({ compactStructuredEncryptionData: "health_profiles_qe" });
+```
+
+## Index Design and Security Decision Matrix {#sec-ch12-matrix}
+
+| Data Attribute | Security Requirement | Selected Protection Technology | Index Strategy |
+| :--- | :--- | :--- | :--- |
+| `tax_id` | Exact Lookup | CSFLE Deterministic | Single-field Index on `BinData(6)` |
+| `annual_income` | Range Search (`$gt`/`$lt`) | Queryable Encryption (QE) | Encrypted Range Index |
+| `bmi` | Underwriting Risk Tiers | Queryable Encryption (QE) | Encrypted Range Index |
+| `identity_blob` | Front-End Write Only | Asymmetric Hybrid RSA-4096 | No Index (Blob Payload) |
+| `email` | Call Center Display | Read-Only Masked View | Index on Base Collection |
+
+::: {.callout-note title="MongoDB Atlas Equivalent"}
+Atlas Performance Advisor monitors index usage on encrypted collections, providing optimization recommendations while alerting when WiredTiger dirty cache thresholds exceed 20%.
+:::
