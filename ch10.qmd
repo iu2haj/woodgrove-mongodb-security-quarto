@@ -1,0 +1,61 @@
+# Field Name Anonymization {#sec-ch10}
+
+## Security and WiredTiger Side Benefits {#sec-ch10-benefits}
+
+BSON documents repeat field names in every stored record. Replacing long keys (`medical_condition_icd10_code`) with compact opaque tokens (`f01`) yields two core benefits:
+
+1. **Security:** Obfuscates payload structure against automated schema inference tools.
+2. **Performance:** Decreases raw document size, reducing storage footprint and WiredTiger RAM cache consumption by 15% to 30%.
+
+## Transparent Implementation with Pydantic v2 {#sec-ch10-pydantic}
+
+`models_obfuscated.py`:
+
+```python
+from pydantic import BaseModel, Field, ConfigDict
+
+class ObfuscatedBaseModel(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+class HealthProfileObf(ObfuscatedBaseModel):
+    id: str = Field(alias="_id")
+    customer_id: str = Field(alias="f00")
+    smoker: bool = Field(alias="f01")
+    bmi: float = Field(alias="f02")
+
+    @classmethod
+    def resolve_alias(cls, field_name: str) -> str:
+        return cls.model_fields[field_name].alias or field_name
+
+# Query construction helper
+query = {HealthProfileObf.resolve_alias("smoker"): True}
+# Resulting database query payload: {"f01": True}
+```
+
+## Red Team Lab: Schema Inference Attack and Countermeasures {#sec-ch10-inference}
+
+`redteam_schema_inference.py`:
+
+```python
+import re
+
+def infer_schema_from_document(doc: dict):
+    inferred = {}
+    for k, v in doc.items():
+        val_str = str(v)
+        if re.match(r"^[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}$", val_str):
+            inferred[k] = "LIKELY_IBAN"
+        elif re.match(r"^[0-9]{3}-[0-9]{2}-[0-9]{4}$", val_str):
+            inferred[k] = "LIKELY_US_SSN"
+        else:
+            inferred[k] = type(v).__name__
+    return inferred
+
+# Test with obfuscated doc containing encrypted field
+sample_doc = {"_id": "123", "f00": "usr-01", "f01": "BinData(6, 'a8f9c1...')"}
+print(f"[+] Inferred Schema Profile: {infer_schema_from_document(sample_doc)}")
+```
+
+::: {.callout-tip title="Blue Team Lesson"}
+Combining field name obfuscation (`f01`) with Client-Side Field Level Encryption (`BinData` subtype 6) completely defeats static schema inference attacks.
+:::

@@ -1,0 +1,47 @@
+# List of Acronyms {.unnumbered}
+
+| Acronym | Meaning |
+| :--- | :--- |
+| **2FA / MFA** | Two-Factor / Multi-Factor Authentication |
+| **AES-GCM** | Advanced Encryption Standard — Galois/Counter Mode |
+| **AML** | Anti-Money Laundering |
+| **BMI** | Body Mass Index |
+| **BSON** | Binary JSON |
+| **BYOK** | Bring Your Own Key |
+| **CA** | Certification Authority |
+| **CMK** | Customer Master Key |
+| **CSFLE** | Client-Side Field Level Encryption |
+| **DBA** | Database Administrator |
+| **DEK** | Data Encryption Key |
+| **DN** | Distinguished Name |
+| **GDPR** | General Data Protection Regulation (EU 2016/679) |
+| **HSM** | Hardware Security Module |
+| **IBAN** | International Bank Account Number |
+| **ICD-10** | International Classification of Diseases, 10th Revision |
+| **IDD** | Insurance Distribution Directive |
+| **IdP** | Identity Provider |
+| **JWT** | JSON Web Token |
+| **KMIP** | Key Management Interoperability Protocol |
+| **KMS** | Key Management Service |
+| **KYC** | Know Your Customer |
+| **mTLS** | Mutual Transport Layer Security |
+| **OIDC** | OpenID Connect |
+| **PAM** | Pluggable Authentication Modules |
+| **PCI-DSS** | Payment Card Industry Data Security Standard |
+| **PHI / PII** | Protected Health Information / Personally Identifiable Information |
+| **PoLP** | Principle of Least Privilege |
+| **PSD2** | Payment Services Directive 2 |
+| **QE** | Queryable Encryption |
+| **RAL** | Gross Annual Income (*Retribuzione Annua Lorda*) |
+| **RBAC** | Role-Based Access Control |
+| **RSA-OAEP** | RSA Optimal Asymmetric Encryption Padding |
+| **SAN** | Subject Alternative Name |
+| **SCRAM** | Salted Challenge Response Authentication Mechanism |
+| **SEPA** | Single Euro Payments Area |
+| **SIEM** | Security Information and Event Management |
+| **SOC** | Security Operations Center |
+| **STRIDE** | Spoofing, Tampering, Repudiation, Information Disclosure, DoS, Elevation of Privilege |
+| **TCM** | Term Life Insurance Policy (*Polizza Temporanea Caso Morte*) |
+| **TFR** | Severance Pay / Pension Contribution (*Trattamento di Fine Rapporto*) |
+| **TLS** | Transport Layer Security |
+| **WORM** | Write Once, Read Many |

@@ -1,0 +1,30 @@
+# Prologue {.unnumbered}
+
+**Case Study:** Woodgrove Insurance — Life/Accident Policies & Pension Fund  
+**Audience:** Security Engineers & DevSecOps | Python (PyMongo & Pydantic v2) | Red Team & Blue Team Strategies
+
+---
+
+## The Silence Before the Breach {.unnumbered}
+
+At 2:14 AM on a Tuesday, nothing crashed.
+
+No sirens went off in the Security Operations Center. The application latency graphs stayed flat and green. Every API health check returned a reassuring `200 OK`, and the nightly backup jobs completed on schedule. Yet in less than four minutes, a single misconfigured microservice handed over the most intimate archive an organization can hold: one hundred thousand lives, flattened into BSON.
+
+Inside those documents sat more than names and addresses. There were medical histories coded in ICD-10, chronic conditions, surgical records, and lifestyle disclosures—the exact kind of sensitive data European regulators classify under Article 9 of the GDPR. Beside them sat gross annual incomes, family dependents, severance destinations, pension allocations, and active SEPA mandates with live IBANs. Everything required to profile a family, hijack a claim payout, or extort a policyholder, stored side by side and readable in plain text.
+
+That scenario is fictional, just like **Woodgrove Insurance**, the company at the center of this book. The failure modes behind it are not.
+
+For years, database security was treated as an afterthought—a thin shell of network firewalls and static passwords wrapped around a soft, trusting core. If the perimeter held, everyone slept well. If it cracked—through a compromised container, a NoSQL injection, a leaked credential, a rogue administrator, or a stolen disk snapshot—the entire vault emptied in seconds.
+
+Modern infrastructure has erased the comfort of a single perimeter. Microservices scale ephemerally across clouds and hybrid clusters. Developers ship schema changes daily. Administrators, auditors, and automated pipelines all touch the same data plane from different trust boundaries. In this reality, trusting the network is reckless, and trusting the database server itself with plaintext sensitive data is no longer good enough.
+
+This book was written for the **Security Engineers and DevSecOps practitioners** who refuse to rely on hope or checkbox compliance. It is not a theoretical survey of security standards, nor is it a dry reference manual of configuration flags. Instead, it is an end-to-end engineering journey built around a single, realistic case study: taking Woodgrove Insurance's MongoDB Enterprise cluster from a completely exposed, "zero-security" baseline to a resilient, verifiable, defense-in-depth architecture.
+
+Every chapter follows the same discipline. We do not merely turn on a defense and assume it works; we **attack our own architecture first**. We sniff unencrypted wire traffic, carve raw medical diagnoses straight out of WiredTiger `.wt` files, bypass fragile API lookups with NoSQL injection, test lateral movement across collections, and run schema inference against obfuscated fields. Only after watching a control fail—or watching an attack succeed—do we engineer the countermeasure in Python, OpenSSL, YAML, and MongoDB Enterprise, then re-run the attack to prove the gap is closed.
+
+Along the way, you will confront the real trade-offs that separate lab demos from production systems. You will see why mutual TLS and Encryption at Rest cannot stop a malicious DBA, how to bring true 2FA and passwordless authentication to human operators and Python workloads, and where to draw the line between **Client-Side Field Level Encryption (CSFLE)**, **Queryable Encryption (QE)**, and **Hybrid Asymmetric Encryption**. You will weigh the operational cost of structural obfuscation, measure the exact latency and storage price of every cryptographic layer on a 100,000-profile dataset, and build a real-time detection engine capable of catching fraud and data scraping before the damage is done.
+
+Security is never a single feature you toggle on a Friday afternoon. It is a series of deliberate, overlapping barriers designed so that when one layer bends—and eventually, one always does—the next layer holds.
+
+Let us start by building the target, breaking it, and securing it from the ground up.

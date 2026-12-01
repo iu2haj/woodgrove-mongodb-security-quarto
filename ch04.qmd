@@ -1,0 +1,131 @@
+# Advanced Authentication and 2FA/MFA Solutions {#sec-ch04}
+
+## Why SCRAM-SHA-256 Is Not Enough {#sec-ch04-scram}
+
+Static credential mechanisms such as SCRAM-SHA-256 are susceptible to credential stuffing, password reuse, and weak secret storage in application code.
+
+| Access Domain | Target Audience | Preferred Authentication Mechanism | Security Control |
+| :--- | :--- | :--- | :--- |
+| **Human Operators** | DBAs, Underwriters, Auditors | OIDC / OAuth2 + MFA | Short-lived tokens, mandatory 2FA. |
+| **Microservices** | KYC Portal, Billing Engine | Native X.509 Certificate Auth | Passwordless, tied to PKI identity. |
+| **Legacy Systems** | Mainframe Batch Jobs | Enterprise LDAP / PAM | Centralized directory sync. |
+
+## Solution 1: 2FA for Human Operators via OIDC (MongoDB Enterprise) {#sec-ch04-oidc}
+
+MongoDB Enterprise supports OpenID Connect (OIDC) integration, allowing database authentication via enterprise Identity Providers (IdPs) like Azure AD or Okta with enforced Multi-Factor Authentication.
+
+`/etc/mongod.conf` snippet:
+
+```yaml
+security:
+  authorization: enabled
+  authenticationMechanisms:
+    - MONGODB-OIDC
+    - MONGODB-X509
+setParameter:
+  oidcIdentityProviders: |-
+    [{
+      "issuer": "https://auth.woodgrove.com/realms/insurance",
+      "clientId": "mongodb-enterprise",
+      "requestScopes": ["openid", "profile", "email"],
+      "authorizationClaim": "groups",
+      "matchUserNameRequirement": "false"
+    }]
+```
+
+Human DBAs authenticate via the CLI using the standard browser flow:
+
+```bash
+mongosh "mongodb://127.0.0.1:27017/?authMechanism=MONGODB-OIDC"
+```
+
+## Solution 2: X.509 Authentication for Python Microservices {#sec-ch04-x509}
+
+Extract the exact RFC 2253 Subject Distinguished Name (DN) from the client certificate:
+
+```bash
+openssl x509 -in python-client.crt -inform PEM -subject -noout
+# Output: subject=C = US, ST = FL, L = Miami, O = Woodgrove Insurance, OU = KYC Microservice, CN = svc-kyc-python
+```
+
+Register the subject user inside the `$external` authentication database via `mongosh`:
+
+```javascript
+db.getSiblingDB("$external").runCommand({
+  createUser: "C=US,ST=FL,L=Miami,O=Woodgrove Insurance,OU=KYC Microservice,CN=svc-kyc-python",
+  roles: [
+    { role: "readWrite", db: "woodgrove_insurance" }
+  ]
+});
+```
+
+Execute X.509 authentication via Python (`test_x509_auth.py`):
+
+```python
+from pymongo import MongoClient
+
+CLIENT_PEM = "python-client.pem"
+CA_FILE = "woodgrove-ca.crt"
+
+client = MongoClient(
+    "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
+    tls=True,
+    tlsCertificateKeyFile=CLIENT_PEM,
+    tlsCAFile=CA_FILE
+)
+
+db = client["woodgrove_insurance"]
+doc_count = db.customers.count_documents({})
+print(f"[+] Authenticated via X.509. Accessible Customer Records: {doc_count}")
+```
+
+## Solution 3: LDAP / PAM Integration (Legacy Contexts) {#sec-ch04-ldap}
+
+For enterprise applications where certificates cannot be provisioned, MongoDB Enterprise supports SASL/LDAP binding directly to Active Directory.
+
+::: {.callout-note title="MongoDB Atlas Equivalent"}
+Atlas replaces manual LDAP/OIDC configuration files with Workforce Identity Federation, managed X.509 certificate generation, and native integration with AWS IAM database authentication.
+:::
+
+## Verification Lab: Red Team vs. Blue Team {#sec-ch04-lab}
+
+`verify_auth_hardening.py`:
+
+```python
+from pymongo import MongoClient
+from pymongo.errors import OperationFailure
+
+CA_FILE = "woodgrove-ca.crt"
+CLIENT_PEM = "python-client.pem"
+
+def run_auth_tests():
+    print("[*] Test 1: Anonymous Connection Attempt...")
+    c1 = MongoClient(
+        "mongodb://127.0.0.1:27017/",
+        tls=True,
+        tlsCAFile=CA_FILE,
+        tlsCertificateKeyFile=CLIENT_PEM,
+        serverSelectionTimeoutMS=2000
+    )
+    try:
+        c1.woodgrove_insurance.customers.find_one()
+        print("[-] FAIL: Anonymous read succeeded.")
+    except OperationFailure:
+        print("[+] PASS: Anonymous read blocked.")
+
+    print("[*] Test 2: Valid X.509 Identity Connection...")
+    c2 = MongoClient(
+        "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
+        tls=True,
+        tlsCAFile=CA_FILE,
+        tlsCertificateKeyFile=CLIENT_PEM
+    )
+    try:
+        c2.woodgrove_insurance.customers.find_one()
+        print("[+] PASS: Valid X.509 identity granted access.")
+    except OperationFailure as e:
+        print(f"[-] FAIL: X.509 access rejected: {e}")
+
+if __name__ == "__main__":
+    run_auth_tests()
+```

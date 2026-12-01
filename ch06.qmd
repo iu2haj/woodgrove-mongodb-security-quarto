@@ -1,0 +1,145 @@
+# Client-Side Field Level Encryption (CSFLE) {#sec-ch06}
+
+## Envelope Encryption Architecture: CMK, DEK, and Key Vault {#sec-ch06-arch}
+
+Client-Side Field Level Encryption (CSFLE) provides a zero-trust cryptographic model: sensitive attributes are encrypted on the client application side before being transmitted across the wire. The database engine and DBAs see only opaque `BinData(6)` payloads.
+
+```text
++-----------------------------------------------------------------------------------+
+|                            CSFLE ARCHITECTURE FLOW                                |
++-----------------------------------------------------------------------------------+
+|                                                                                   |
+|  [ Python App (PyMongo) ] --( Plaintext Data )--> [ crypt_shared / pymongocrypt ] |
+|                                                                  |                |
+|                                                       Encrypts with DEK           |
+|                                                                  v                |
+|  [ MongoDB Database Engine ] <--( BinData Subtype 6 )------------+                |
+|  (Only sees Ciphertext)                                                           |
+|                                                                                   |
++-----------------------------------------------------------------------------------+
+```
+
+Envelope encryption uses a two-tier hierarchy:
+
+1. **Customer Master Key (CMK):** Stored securely in an external KMS (Local Keyfile, AWS KMS, Azure Key Vault, or HashiCorp Vault).
+2. **Data Encryption Keys (DEKs):** Stored inside the database in an `encryption.__keyVault` collection, encrypted by the CMK.
+
+## Deterministic vs. Random Encryption {#sec-ch06-modes}
+
+| Encryption Type | Cryptographic Algorithm | Database Capability | Security Profile | Recommended Fields |
+| :--- | :--- | :--- | :--- | :--- |
+| **Deterministic** | `AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic` | Supports exact equality queries (`$eq`). | Susceptible to frequency analysis on low-cardinality values. | Tax ID, IBAN, Social Security Number. |
+| **Random** | `AEAD_AES_256_CBC_HMAC_SHA_512-Random` | No server-side queryability. | Maximum semantic security (identical values produce distinct ciphertexts). | Medical diagnoses, income, address. |
+
+## Python Lab: CSFLE with PyMongo {#sec-ch06-lab}
+
+`csfle_woodgrove.py`:
+
+```python
+import os
+import base64
+from pymongo import MongoClient
+from pymongo.encryption import ClientEncryption, AutoEncryptionOpts
+
+# 1. Setup Master Key (96-byte local key for lab environment)
+KMS_PROVIDERS = {
+    "local": {
+        "key": os.urandom(96)
+    }
+}
+KEY_VAULT_NAMESPACE = "encryption.__keyVault"
+
+client = MongoClient(
+    "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
+    tls=True,
+    tlsCertificateKeyFile="python-client.pem",
+    tlsCAFile="woodgrove-ca.crt"
+)
+
+# 2. Ensure Key Vault Indexing
+key_vault_db, key_vault_coll = KEY_VAULT_NAMESPACE.split(".")
+client[key_vault_db][key_vault_coll].create_index(
+    "keyAltNames", unique=True, partialFilterExpression={"keyAltNames": {"$exists": True}}
+)
+
+# 3. Create Data Encryption Key (DEK)
+client_encryption = ClientEncryption(
+    KMS_PROVIDERS,
+    KEY_VAULT_NAMESPACE,
+    client,
+    client.codec_options
+)
+dek_id = client_encryption.create_data_key("local", key_alt_names=["kyc_dek"])
+
+# 4. Define Encryption Schema Map
+SCHEMA_MAP = {
+    "woodgrove_insurance.customers": {
+        "bsonType": "object",
+        "properties": {
+            "tax_id": {
+                "encrypt": {
+                    "keyId": [dek_id],
+                    "algorithm": "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic",
+                    "bsonType": "string"
+                }
+            },
+            "annual_income": {
+                "encrypt": {
+                    "keyId": [dek_id],
+                    "algorithm": "AEAD_AES_256_CBC_HMAC_SHA_512-Random",
+                    "bsonType": "double"
+                }
+            }
+        }
+    }
+}
+
+# 5. Initialize Auto-Encrypting Client
+auto_encryption_opts = AutoEncryptionOpts(
+    KMS_PROVIDERS,
+    KEY_VAULT_NAMESPACE,
+    schema_map=SCHEMA_MAP
+)
+
+secure_client = MongoClient(
+    "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
+    tls=True,
+    tlsCertificateKeyFile="python-client.pem",
+    tlsCAFile="woodgrove-ca.crt",
+    auto_encryption_opts=auto_encryption_opts
+)
+
+db = secure_client["woodgrove_insurance"]
+
+# Write Record
+db.customers.insert_one({
+    "_id": "csfle-user-01",
+    "tax_id": "TX123456789",
+    "first_name": "Alice",
+    "last_name": "Smith",
+    "email": "alice@woodgrove.com",
+    "phone": "555-0199",
+    "annual_income": 95000.00
+})
+
+print("[+] Encrypted document successfully inserted via CSFLE.")
+```
+
+## Red Team vs. Blue Team: DBA Dump and Frequency Analysis {#sec-ch06-verify}
+
+**Red Team (Raw DB Inspection via Unencrypted Client):**
+
+Connecting via standard `mongosh` without decryption keys yields raw BSON representations:
+
+```javascript
+db.customers.findOne({_id: "csfle-user-01"});
+// Result: tax_id and annual_income appear as BinData(6, "...")
+```
+
+::: {.callout-warning title="Blue Team Security Rule"}
+Never apply deterministic encryption to fields with low entropy (e.g., `smoker: true/false` or gender). Attacker frequency analysis on deterministic ciphertexts can infer underlying values without cracking AES keys.
+:::
+
+::: {.callout-note title="MongoDB Atlas Equivalent"}
+CSFLE is client-side and cloud-agnostic; code written for on-premises MongoDB operates identically on MongoDB Atlas, leveraging AWS KMS, Azure Key Vault, or GCP KMS for CMK management.
+:::

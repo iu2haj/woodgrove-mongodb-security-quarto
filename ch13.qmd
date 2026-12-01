@@ -1,0 +1,38 @@
+# Targeted Audit Logging {#sec-ch13}
+
+## Filtering Strategy: Targeted Audit vs. Log Flooding {#sec-ch13-filter}
+
+Logging every database read introduces performance degradation and generates excessive log volumes. Production auditing should target four key security events:
+
+1. Authentication failures (`authCheck`).
+2. Schema changes and DDL operations (`createCollection`, `dropDatabase`).
+3. Administrative role mutations (`grantRoleToUser`, `createUser`).
+4. Read/Write operations on high-sensitivity collections (`health_profiles`, `payment_methods`).
+
+`/etc/mongod.conf` (Targeted Audit Configuration):
+
+```yaml
+auditLog:
+  destination: file
+  format: JSON
+  path: /var/log/mongodb/audit.json
+  filter: >
+    {
+      $or: [
+        { atype: "authCheck", "param.result": { $ne: 0 } },
+        { atype: { $in: ["createUser", "dropUser", "grantRoleToUser", "revokeRoleFromUser", "createCollection", "dropCollection"] } },
+        { atype: "readAuthzCheck", "param.ns": { $in: ["woodgrove_insurance.c_02_f3", "woodgrove_insurance.c_03_b1"] } }
+      ]
+    }
+```
+
+## Log Protection and Immutability (WORM) {#sec-ch13-worm}
+
+Audit log integrity must be protected against local tampering by malicious actors or compromised root services:
+
+1. **Real-Time Log Forwarding:** Stream `/var/log/mongodb/audit.json` to a remote Security Information and Event Management (SIEM) system via `rsyslog` over TLS.
+2. **WORM Storage:** Forward logs to Write Once Read Many (WORM) cloud storage buckets with locked retention policies.
+
+::: {.callout-note title="MongoDB Atlas Equivalent"}
+Atlas integrates directly with AWS CloudWatch, Azure Monitor, and Datadog, enforcing append-only immutability for system audit trails.
+:::

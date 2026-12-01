@@ -1,0 +1,24 @@
+# Analytical Index {.unnumbered}
+
+- **AES256-GCM:** @sec-ch03-ear, @sec-ch08-sep, @sec-ch08-lab, @sec-ch11-overhead
+- **Anonymization (DB, Collection, Field Names):** @sec-ch09, @sec-ch10
+- **Asymmetric Encryption (Hybrid RSA-OAEP):** @sec-ch08, @sec-ch11-overhead, @sec-ch12-matrix
+- **Audit Logging & WORM:** @sec-ch13, @sec-ch14-lab
+- **Benchmarking & Performance:** @sec-ch11, @sec-ch12
+- **BSON / BinData / Decimal128:** @sec-ch01-internals, @sec-ch01-python, @sec-ch06-arch, @sec-ch10-benefits
+- **Change Streams:** @sec-ch01-internals, @sec-ch14
+- **Crypto-Shredding (GDPR Art. 17):** @sec-ch01-business, @sec-ch08-shredding
+- **CSFLE (Deterministic / Random):** @sec-ch06, @sec-ch11-overhead, @sec-ch12-pool, @sec-ch12-matrix
+- **Encryption at Rest (WiredTiger / KMIP / BYOK):** @sec-ch03-ear, @sec-ch03-verify, @sec-ch15
+- **GDPR Art. 9 (Health Data):** @sec-ch01-business, @sec-ch01-modeling, @sec-ch05-matrix, @sec-ch06-arch, @sec-ch13-filter, @sec-ch14-rules
+- **KYC (Know Your Customer):** @sec-ch01-modeling, @sec-ch02-lab2, @sec-ch05-matrix
+- **MongoDB Atlas (Cloud Equivalents):** @sec-ch01-lab, @sec-ch02-actors, @sec-ch03-ear, @sec-ch04-ldap, @sec-ch05-views, @sec-ch06-verify, @sec-ch07-leakage, @sec-ch09-mapper, @sec-ch12-matrix, @sec-ch13-worm
+- **mTLS & OpenSSL PKI:** @sec-ch03, @sec-ch15-killchain
+- **NoSQL Injection:** @sec-ch02-lab2
+- **OIDC & 2FA/MFA:** @sec-ch04-scram, @sec-ch04-oidc, @sec-ch04-ldap, @sec-ch14-rules
+- **Pydantic v2:** @sec-ch01-python, @sec-ch02-lab2, @sec-ch10-pydantic
+- **Queryable Encryption (QE Equality & Range):** @sec-ch07, @sec-ch11-overhead, @sec-ch12-qe, @sec-ch12-matrix
+- **RBAC & Read-Only Views:** @sec-ch05, @sec-ch15-killchain
+- **Schema Inference:** @sec-ch10-inference
+- **STRIDE Threat Modeling:** @sec-ch02-stride, @sec-ch02-actors
+- **X.509 Authentication:** @sec-ch04-x509, @sec-ch04-lab, @sec-ch05-roles, @sec-ch05-lab
