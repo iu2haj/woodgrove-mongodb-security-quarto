@@ -18,10 +18,17 @@ Exposing intuitive collection names (`customers`, `payment_methods`, `health_pro
 `namespace_mapper.py`:
 
 ```python
+# Translates the canonical (readable) names used in application code into the
+# obfuscated namespaces that actually exist in the cluster, and back again.
+# The mapping is the only "secret" that links c_02_f3 to health data, so it is
+# kept out of the database and distributed to services in encrypted form.
+import json
 from cryptography.fernet import Fernet
 
 class SecureNamespaceMapper:
     def __init__(self, key: bytes = None):
+        # Fernet = AES-128-CBC + HMAC-SHA256 authenticated encryption. The key
+        # protects the mapping at rest (config files, CI variables, images).
         self.key = key or Fernet.generate_key()
         self.cipher = Fernet(self.key)
         self.map = {
@@ -31,17 +38,82 @@ class SecureNamespaceMapper:
             "payment_methods": "c_03_b1",
             "contracts": "c_04_d9"
         }
+        # Reverse lookup used when translating audit logs and error messages.
         self.reverse_map = {v: k for k, v in self.map.items()}
 
     def get_collection_alias(self, canonical_name: str) -> str:
+        # Unknown names pass through unchanged (e.g., system collections).
         return self.map.get(canonical_name, canonical_name)
 
     def resolve_canonical_name(self, alias: str) -> str:
         return self.reverse_map.get(alias, alias)
 
-# Global Instance Initializer
+    def export_encrypted_map(self) -> bytes:
+        # Ship this token to services instead of a plaintext JSON mapping.
+        return self.cipher.encrypt(json.dumps(self.map).encode())
+
+    @classmethod
+    def from_encrypted_map(cls, key: bytes, token: bytes) -> "SecureNamespaceMapper":
+        inst = cls(key)
+        inst.map = json.loads(inst.cipher.decrypt(token))
+        inst.reverse_map = {v: k for k, v in inst.map.items()}
+        return inst
+
+# Global instance initializer
 mapper = SecureNamespaceMapper()
+
+if __name__ == "__main__":
+    db_name = mapper.get_collection_alias("woodgrove_insurance")
+    coll_name = mapper.get_collection_alias("health_profiles")
+    print(f"[+] health_profiles is stored as {db_name}.{coll_name}")
+    print(f"[+] c_03_b1 resolves to {mapper.resolve_canonical_name('c_03_b1')}")
+    print(f"[+] Encrypted mapping token: {mapper.export_encrypted_map()[:24].decode()}...")
 ```
+
+Expected output (the token differs on every run):
+
+```text
+[+] health_profiles is stored as db_wg_9f4a.c_02_f3
+[+] c_03_b1 resolves to payment_methods
+[+] Encrypted mapping token: gAAAAABnTX3kq9V1c8xZ0ePf...
+```
+
+Apply the mapping to the cluster with `mongosh`, authenticated as the break-glass DBA:
+
+```javascript
+// renameCollection across databases moves the data to the obfuscated namespace.
+// In MongoDB 9.0 a cross-database rename on a replica set holds an exclusive
+// lock on both source and target: schedule it in a maintenance window.
+const moves = {
+  "customers": "c_01_a8",
+  "health_profiles": "c_02_f3",
+  "payment_methods": "c_03_b1",
+  "contracts": "c_04_d9"
+};
+for (const [src, dst] of Object.entries(moves)) {
+  printjson(db.adminCommand({
+    renameCollection: `woodgrove_insurance.${src}`,
+    to: `db_wg_9f4a.${dst}`
+  }));
+}
+```
+
+Expected output:
+
+```text
+{ ok: 1 }
+{ ok: 1 }
+{ ok: 1 }
+{ ok: 1 }
+```
+
+::: {.callout-important title="What Renaming Does Not Carry Over"}
+- **RBAC privileges** reference namespaces by name: roles such as `role_kyc_service` must be updated (`db.updateRole()` / `grantPrivilegesToRole`) to point to `db_wg_9f4a.c_01_a8` and the other new names.
+- **Views** (`v_customers_callcenter`) are not moved; re-create them on the new namespace as `db_wg_9f4a.v_01_cc`.
+- **Encrypted collections**: CSFLE schema maps and audit filters must use the new namespace. Do not rename Queryable Encryption collections; create them under the obfuscated name from the start, because their metadata collections are bound to the original name.
+:::
+
+For readability, the code in Chapters 11 and 12 keeps the canonical names. Once obfuscation is deployed, resolve every name through `mapper` instead; the audit filter in Chapter 13 and the detection engine in Chapter 14 already use the obfuscated namespaces.
 
 ::: {.callout-note title="MongoDB Atlas Equivalent"}
 Database and collection renaming applies at the logical layer and is fully supported in Atlas. Database access controls must be aligned with obfuscated namespace identifiers in deployment automation scripts.

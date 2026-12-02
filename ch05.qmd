@@ -13,32 +13,57 @@ Granting default roles like `readWrite` violates the Principle of Least Privileg
 
 ## Creating Custom Roles in MongoDB Enterprise {#sec-ch05-roles}
 
-Execute granular role definition via `mongosh`:
+Execute granular role definition via `mongosh`, authenticated as the break-glass DBA from @sec-ch04-bootstrap:
 
 ```javascript
+// Custom roles are defined in the admin database so they can reference
+// resources in any database.
 use admin;
 
-// 1. Create KYC Service Role
+// 1. Create the KYC service role.
+//    Each privilege = resource (db + collection) + list of allowed actions.
+//    Note what is NOT granted: "remove" (no deletes), "dropCollection",
+//    and any access to health_profiles or payment_methods.
 db.createRole({
   role: "role_kyc_service",
   privileges: [
     { resource: { db: "woodgrove_insurance", collection: "customers" }, actions: ["find", "insert", "update"] },
-    { resource: { db: "woodgrove_insurance", collection: "contracts" }, actions: ["find"] }
+    { resource: { db: "woodgrove_insurance", collection: "contracts" }, actions: ["find"] },
+    // Read-only access to the CSFLE key vault (Chapter 6): the driver must
+    // fetch the encrypted DEKs to encrypt/decrypt fields. Creating or
+    // deleting keys stays a DBA/key-custodian task.
+    { resource: { db: "encryption", collection: "__keyVault" }, actions: ["find"] }
   ],
-  roles: []
+  roles: []   // No inherited roles: nothing beyond the list above.
 });
 
-// 2. Assign Granular Role to Python X.509 User
+// 2. Assign the granular role to the Python X.509 user.
+//    The user name must be the RFC 2253 Subject DN used in Chapter 4.
 db.getSiblingDB("$external").grantRolesToUser(
-  "C=US,ST=FL,L=Miami,O=Woodgrove Insurance,OU=KYC Microservice,CN=svc-kyc-python",
+  "CN=svc-kyc-python,OU=KYC Microservice,O=Woodgrove Insurance,L=Miami,ST=FL,C=US",
   [ { role: "role_kyc_service", db: "admin" } ]
 );
 
-// Revoke generic administrative or broad access roles
+// 3. Revoke the broad bootstrap role granted in Chapter 4.
 db.getSiblingDB("$external").revokeRolesFromUser(
-  "C=US,ST=FL,L=Miami,O=Woodgrove Insurance,OU=KYC Microservice,CN=svc-kyc-python",
+  "CN=svc-kyc-python,OU=KYC Microservice,O=Woodgrove Insurance,L=Miami,ST=FL,C=US",
   [ { role: "readWrite", db: "woodgrove_insurance" } ]
 );
+
+// 4. Verify the effective roles and privileges of the service account.
+db.getSiblingDB("$external").getUser(
+  "CN=svc-kyc-python,OU=KYC Microservice,O=Woodgrove Insurance,L=Miami,ST=FL,C=US"
+).roles;
+```
+
+Expected output:
+
+```text
+switched to db admin
+{ ok: 1 }
+{ ok: 1 }
+{ ok: 1 }
+[ { role: 'role_kyc_service', db: 'admin' } ]
 ```
 
 ## Field-Level Restriction: Read-Only Views {#sec-ch05-views}
@@ -48,24 +73,40 @@ To prevent call center operators from viewing sensitive PII (such as full tax ID
 ```javascript
 use woodgrove_insurance;
 
+// A view is a stored, read-only aggregation pipeline evaluated on every query.
+// Users granted "find" on the view never need any privilege on the base
+// collection, so they cannot bypass the masking by querying "customers".
 db.createView(
-  "v_customers_callcenter",
-  "customers",
+  "v_customers_callcenter",   // Name of the view
+  "customers",                // Source (base) collection
   [
     {
+      // $project acts as an allow-list: only the fields listed with 1 or with
+      // a computed expression are returned. annual_income and the full tax_id
+      // are excluded simply by not being listed.
       $project: {
         _id: 1,
         first_name: 1,
         last_name: 1,
         phone: 1,
+        // "alice@woodgrove.com" -> "woodgrove.com": split at "@" and keep element 1.
         email_domain: { $arrayElemAt: [{ $split: ["$email", "@"] }, 1] },
-        tax_id_masked: { $concat: ["XXXXXX-", { $substrCP: ["$tax_id", 10, 6] }] }
+        // Keep only the last 4 characters of the tax ID:
+        // start index = string length - 4, length = 4.
+        tax_id_masked: {
+          $concat: [
+            "XXX-XX-",
+            { $substrCP: ["$tax_id", { $subtract: [{ $strLenCP: "$tax_id" }, 4] }, 4] }
+          ]
+        }
       }
     }
   ]
 );
 
 use admin;
+
+// Call center role: "find" on the view namespace only.
 db.createRole({
   role: "role_callcenter_ro",
   privileges: [
@@ -73,6 +114,26 @@ db.createRole({
   ],
   roles: []
 });
+
+// Preview what a call center operator sees.
+db.getSiblingDB("woodgrove_insurance").v_customers_callcenter.findOne();
+```
+
+Expected output:
+
+```text
+switched to db woodgrove_insurance
+{ ok: 1 }
+switched to db admin
+{ ok: 1 }
+{
+  _id: '0b6f0c1e-5d7e-4f2a-9b1c-3e8a7d6f5c41',
+  first_name: 'Laura',
+  last_name: 'Mills',
+  phone: '(555) 013-2210',
+  email_domain: 'example.org',
+  tax_id_masked: 'XXX-XX-0921'
+}
 ```
 
 ::: {.callout-note title="MongoDB Atlas Equivalent"}
@@ -84,6 +145,8 @@ Custom roles and database aggregation views created via `mongosh` are fully port
 `verify_rbac_isolation.py`:
 
 ```python
+# Connects as the KYC microservice and probes the edges of role_kyc_service:
+# one allowed operation and two that must be refused with "Unauthorized" (code 13).
 from pymongo import MongoClient
 from pymongo.errors import OperationFailure
 
@@ -100,24 +163,39 @@ db = client["woodgrove_insurance"]
 
 print("[*] Testing KYC Microservice collection authorization boundaries...")
 
-# Authorized action
+# Authorized action: "find" on customers is in the role.
 try:
     doc = db.customers.find_one()
     print("[+] PASS: Authorized read on 'customers' succeeded.")
 except OperationFailure as e:
     print(f"[-] FAIL: Authorized read blocked: {e}")
 
-# Unauthorized action (Accessing Health Data)
+# Unauthorized action: the role has no privilege at all on health_profiles.
 try:
     db.health_profiles.find_one()
     print("[-] FAIL: Unauthorized access to 'health_profiles' succeeded!")
 except OperationFailure:
     print("[+] PASS: Read access to 'health_profiles' successfully blocked by RBAC.")
 
-# Unauthorized action (Deleting records)
+# Unauthorized action: "remove" was deliberately left out of the role.
+# Authorization is checked before the filter is evaluated, so even a delete
+# that would match nothing is refused.
 try:
     db.customers.delete_one({"_id": "non-existent"})
     print("[-] FAIL: Unauthorized delete on 'customers' succeeded!")
 except OperationFailure:
     print("[+] PASS: Delete access on 'customers' successfully blocked by RBAC.")
 ```
+
+Expected output:
+
+```text
+[*] Testing KYC Microservice collection authorization boundaries...
+[+] PASS: Authorized read on 'customers' succeeded.
+[+] PASS: Read access to 'health_profiles' successfully blocked by RBAC.
+[+] PASS: Delete access on 'customers' successfully blocked by RBAC.
+```
+
+::: {.callout-tip title="Which Identity Runs the Labs in Chapters 6-8?"}
+Creating Data Encryption Keys and encrypted collections are **key-custodian** operations, which `role_kyc_service` deliberately cannot perform. The setup steps in the following chapters therefore connect with the break-glass DBA certificate (`dba-breakglass.pem`), while runtime reads and writes use the service certificate (`python-client.pem`). In production, replace the break-glass identity with a dedicated key-custodian role limited to the `encryption.__keyVault` namespace.
+:::

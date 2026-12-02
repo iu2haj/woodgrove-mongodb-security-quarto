@@ -7,7 +7,25 @@ Unencrypted database traffic allows local attackers or compromised container sid
 **Red Team Verification (Traffic Sniffing):**
 
 ```bash
+# -i lo      : capture on the loopback interface (client and server share the VM)
+# port 27017 : only MongoDB wire-protocol traffic
+# -nn        : do not resolve host names or port names
+# -X         : print each packet payload in hex and ASCII
+# -c 5       : stop after five packets
+# Run redteam_exfil.py (Chapter 2) in a second terminal to generate traffic.
 sudo tcpdump -i lo port 27017 -nn -X -c 5
+```
+
+Expected output (abridged): field names and values are readable in the ASCII column.
+
+```text
+listening on lo, link-type EN10MB (Ethernet), snapshot length 262144 bytes
+10:42:17.311902 IP 127.0.0.1.27017 > 127.0.0.1.51544: Flags [P.], seq 1:612, ack 140, length 611
+        0x0090:  0274 6178 5f69 6400 0c00 0000 3531 322d  .tax_id.....512-
+        0x00a0:  3338 2d30 3932 3100 0266 6972 7374 5f6e  38-0921..first_n
+        0x00b0:  616d 6500 0600 0000 4c61 7572 6100 0261  ame.....Laura..a
+...
+5 packets captured
 ```
 
 Mutual TLS (mTLS) enforces cryptographically signed identities for both server and client connections, preventing Man-in-the-Middle (MitM) attacks and unauthorized host connections.
@@ -17,70 +35,153 @@ Mutual TLS (mTLS) enforces cryptographically signed identities for both server a
 Generate a dedicated Certificate Authority (CA) and certificates with strict permissions:
 
 ```bash
-# 1. Create CA Key and Certificate
+# Work in a private directory; umask 077 makes every new file owner-only.
+mkdir -p ~/woodgrove-pki && cd ~/woodgrove-pki && umask 077
+
+# ---------------------------------------------------------------------------
+# 1. Root CA: 4096-bit RSA key + self-signed certificate valid for 10 years.
+#    Whoever holds woodgrove-ca.key can mint trusted identities: keep it
+#    offline (or in an HSM) in production.
+# ---------------------------------------------------------------------------
 openssl genrsa -out woodgrove-ca.key 4096
 openssl req -new -x509 -days 3650 -key woodgrove-ca.key -out woodgrove-ca.crt \
     -subj "/C=US/ST=FL/L=Miami/O=Woodgrove Insurance/CN=WoodgroveRootCA"
 
-# 2. Create Server Certificate with SAN
+# ---------------------------------------------------------------------------
+# 2. Server certificate for mongod.
+#    The Subject Alternative Name (SAN) must list every host name and IP that
+#    clients put in their connection string: drivers verify it.
+# ---------------------------------------------------------------------------
 openssl genrsa -out mongodb-server.key 2048
 openssl req -new -key mongodb-server.key -out mongodb-server.csr \
     -subj "/C=US/ST=FL/L=Miami/O=Woodgrove Insurance/CN=mongodb-server"
 
-cat <<EOF > server_san.ext
+# X.509 v3 extensions applied when the CA signs the request.
+# clientAuth is included because replica set members also act as TLS
+# clients when they connect to each other.
+cat <<'EXT' > server_san.ext
 authorityKeyIdentifier=keyid,issuer
 basicConstraints=CA:FALSE
 keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth, clientAuth
 subjectAltName = @alt_names
 [alt_names]
 DNS.1 = mongodb-server
 IP.1 = 127.0.0.1
-EOF
+EXT
 
+# Sign the server CSR with the CA (valid 2 years). -CAcreateserial creates
+# woodgrove-ca.srl, which tracks the serial numbers already issued.
 openssl x509 -req -in mongodb-server.csr -CA woodgrove-ca.crt -CAkey woodgrove-ca.key \
     -CAcreateserial -out mongodb-server.crt -days 730 -extfile server_san.ext
 
+# mongod expects the private key and the certificate in a single PEM file.
 cat mongodb-server.key mongodb-server.crt > mongodb-server.pem
 chmod 600 mongodb-server.pem woodgrove-ca.key
 
-# 3. Create Client Certificate for Python Microservice
+# ---------------------------------------------------------------------------
+# 3. Client certificate for the Python KYC microservice.
+#    Its Subject DN becomes the database user name in Chapter 4. Because the
+#    OU differs from the server certificate, MongoDB never mistakes this
+#    client for a cluster member.
+# ---------------------------------------------------------------------------
 openssl genrsa -out python-client.key 2048
 openssl req -new -key python-client.key -out python-client.csr \
     -subj "/C=US/ST=FL/L=Miami/O=Woodgrove Insurance/OU=KYC Microservice/CN=svc-kyc-python"
 
+# Restrict this certificate to TLS client authentication.
+cat <<'EXT' > client.ext
+basicConstraints=CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = clientAuth
+EXT
+
 openssl x509 -req -in python-client.csr -CA woodgrove-ca.crt -CAkey woodgrove-ca.key \
-    -CAcreateserial -out python-client.crt -days 365
+    -CAcreateserial -out python-client.crt -days 365 -extfile client.ext
 
 cat python-client.key python-client.crt > python-client.pem
 chmod 600 python-client.pem
+
+# ---------------------------------------------------------------------------
+# 4. Check that both certificates chain to the CA, then install the server
+#    files where mongod can read them. The service account is "mongod" on
+#    RHEL-family systems and "mongodb" on Debian/Ubuntu.
+# ---------------------------------------------------------------------------
+openssl verify -CAfile woodgrove-ca.crt mongodb-server.crt python-client.crt
+sudo install -o mongod -g mongod -m 600 mongodb-server.pem /etc/ssl/mongodb-server.pem
+sudo install -o mongod -g mongod -m 644 woodgrove-ca.crt   /etc/ssl/woodgrove-ca.crt
+```
+
+Expected output (`genrsa` is silent in OpenSSL 3.x; each signing step prints two lines):
+
+```text
+Certificate request self-signature ok
+subject=C=US, ST=FL, L=Miami, O=Woodgrove Insurance, CN=mongodb-server
+Certificate request self-signature ok
+subject=C=US, ST=FL, L=Miami, O=Woodgrove Insurance, OU=KYC Microservice, CN=svc-kyc-python
+mongodb-server.crt: OK
+python-client.crt: OK
 ```
 
 ## Encryption at Rest on WiredTiger (MongoDB Enterprise) {#sec-ch03-ear}
 
-MongoDB Enterprise provides native Encryption at Rest for the WiredTiger engine using a two-tier key hierarchy: a Customer Master Key (CMK) wraps internal Data Encryption Keys (DEKs) that encrypt `.wt` blocks using `AES-256-GCM`.
+MongoDB Enterprise provides native Encryption at Rest for the WiredTiger engine using a two-tier key hierarchy: a master key (the Customer Master Key, CMK, in this book's terminology) wraps internal per-database keys (DEKs) that encrypt the `.wt` data files and the journal. The default cipher is `AES256-CBC`; this book selects `AES256-GCM`, which MongoDB Enterprise supports only on Linux.
 
 | Deployment Model | Key Storage | Use Case | Key Rotation Mechanism |
 | :--- | :--- | :--- | :--- |
-| **Local Keyfile** | File on disk (permission `400`). | Lab / Development only. | Manual file replacement & restart. |
-| **KMIP / Key Vault** | External HSM (e.g., HashiCorp Vault). | Enterprise Production. | Automated online re-keying. |
+| **Local Keyfile** | File on disk (permission `600`, owned by the `mongod` service account). | Lab / Development only. | Re-sync each member with a new keyfile (initial sync into an empty `dbPath`). |
+| **KMIP** | External KMIP-compliant key manager or HSM (e.g., HashiCorp Vault Enterprise, Thales CipherTrust). | Enterprise Production. | Master key rotation by restarting each member with `--kmipRotateMasterKey` (rolling, one member at a time). |
+
+Create the local keyfile used in the lab:
+
+```bash
+# 32 random bytes, Base64-encoded = a 256-bit AES master key.
+openssl rand -base64 32 | sudo tee /etc/ssl/mongodb-keyfile > /dev/null
+
+# mongod refuses to start if the keyfile is accessible to other users.
+sudo chown mongod:mongod /etc/ssl/mongodb-keyfile
+sudo chmod 600 /etc/ssl/mongodb-keyfile
+sudo ls -l /etc/ssl/mongodb-keyfile
+```
+
+Expected output:
+
+```text
+-rw------- 1 mongod mongod 45 Dec  2 10:51 /etc/ssl/mongodb-keyfile
+```
 
 `/etc/mongod.conf` (Hardened Network & Encryption at Rest):
 
 ```yaml
+storage:
+  dbPath: /var/lib/mongodb
+
 net:
   port: 27017
+  # Loopback only for the lab. In production list the host's private
+  # interface(s) explicitly; never 0.0.0.0.
   bindIp: 127.0.0.1
   tls:
+    # Refuse every connection that does not use TLS.
     mode: requireTLS
+    # Server private key + certificate presented to clients.
     certificateKeyFile: /etc/ssl/mongodb-server.pem
+    # CA used to validate client certificates.
     CAFile: /etc/ssl/woodgrove-ca.crt
+    # false = every client MUST present a certificate signed by CAFile (mutual TLS).
     allowConnectionsWithoutCertificates: false
+    # Negotiate TLS 1.3 only (see the checklist in Chapter 15).
+    # Use "TLS1_0,TLS1_1" instead if legacy clients still need TLS 1.2.
+    disabledProtocols: TLS1_0,TLS1_1,TLS1_2
 
 security:
+  # WiredTiger Encryption at Rest (Enterprise only).
   enableEncryption: true
+  # AES256-GCM (Linux only) or AES256-CBC (default).
   encryptionCipherMode: AES256-GCM
+  # Lab master key created above. Mutually exclusive with the kmip section.
   encryptionKeyFile: /etc/ssl/mongodb-keyfile
-  # Production KMIP Configuration Example:
+  # Production KMIP configuration (replaces encryptionKeyFile):
   # kmip:
   #   serverName: kms.woodgrove.internal
   #   port: 5696
@@ -91,6 +192,45 @@ replication:
   replSetName: "rs0"
 ```
 
+::: {.callout-important title="Enabling Encryption on an Existing Data Directory"}
+Encryption at Rest cannot be switched on in place: `mongod` will not start with `enableEncryption: true` on data files that were written unencrypted. For the single-node lab, dump the data, start the hardened configuration on an empty `dbPath`, and restore:
+
+```bash
+# 1. Dump every database while the instance is still unencrypted and open.
+mongodump --uri "mongodb://127.0.0.1:27017/?replicaSet=rs0" --out /tmp/woodgrove-dump
+
+# 2. Stop mongod and move the plaintext data files aside.
+sudo systemctl stop mongod
+sudo mv /var/lib/mongodb /var/lib/mongodb.plaintext
+sudo install -d -o mongod -g mongod -m 700 /var/lib/mongodb
+
+# 3. Start with the hardened mongod.conf and re-create the replica set over mTLS.
+sudo systemctl start mongod
+mongosh --quiet --host 127.0.0.1 --tls \
+  --tlsCAFile ~/woodgrove-pki/woodgrove-ca.crt \
+  --tlsCertificateKeyFile ~/woodgrove-pki/python-client.pem \
+  --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})'
+
+# 4. Restore the dump over mTLS.
+mongorestore --host 127.0.0.1 --ssl \
+  --sslCAFile ~/woodgrove-pki/woodgrove-ca.crt \
+  --sslPEMKeyFile ~/woodgrove-pki/python-client.pem /tmp/woodgrove-dump
+
+# 5. Destroy the plaintext copies: they are exactly what this layer protects against.
+sudo find /var/lib/mongodb.plaintext /tmp/woodgrove-dump -type f -exec shred -u {} +
+sudo rm -rf /var/lib/mongodb.plaintext /tmp/woodgrove-dump
+```
+
+Expected output (`rs.initiate()` and the last line of `mongorestore`):
+
+```text
+{ ok: 1 }
+2026-12-02T10:58:41.204+0000    400000 document(s) restored successfully. 0 document(s) failed to restore.
+```
+
+In a multi-member replica set, perform a rolling initial sync of each member into an empty, encrypted `dbPath` instead.
+:::
+
 ::: {.callout-note title="MongoDB Atlas Equivalent"}
 Atlas enforces Encryption at Rest by default for all clusters using cloud provider storage encryption. For enhanced compliance, Atlas supports Customer-Managed Keys (BYOK) integrated with AWS KMS, Azure Key Vault, or GCP KMS on M10+ instances.
 :::
@@ -100,22 +240,26 @@ Atlas enforces Encryption at Rest by default for all clusters using cloud provid
 `test_mtls_connection.py`:
 
 ```python
-import ssl
+# Proves two things:
+#   1. a client WITHOUT a certificate is rejected during the TLS handshake;
+#   2. a client WITH a CA-signed certificate connects, and the server reports
+#      that Encryption at Rest is active.
 from pymongo import MongoClient
 from pymongo.errors import ServerSelectionTimeoutError, ConnectionFailure
 
-CA_FILE = "woodgrove-ca.crt"
-CLIENT_PEM = "python-client.pem"
+CA_FILE = "woodgrove-ca.crt"       # Trust anchor used to validate the SERVER certificate
+CLIENT_PEM = "python-client.pem"   # Client key + certificate presented to the server
 
 def test_connections():
     print("[*] Testing connection without client certificate...")
     try:
         bad_client = MongoClient(
             "mongodb://127.0.0.1:27017/?replicaSet=rs0",
-            tls=True,
-            tlsCAFile=CA_FILE,
+            tls=True,                      # Encrypt the channel and verify the server...
+            tlsCAFile=CA_FILE,             # ...but present NO client certificate.
             serverSelectionTimeoutMS=2000
         )
+        # The server aborts the handshake, so server selection times out.
         bad_client.admin.command("ping")
         print("[-] ERROR: Unauthenticated connection succeeded!")
     except (ServerSelectionTimeoutError, ConnectionFailure):
@@ -125,20 +269,58 @@ def test_connections():
     good_client = MongoClient(
         "mongodb://127.0.0.1:27017/?replicaSet=rs0",
         tls=True,
-        tlsCertificateKeyFile=CLIENT_PEM,
+        tlsCertificateKeyFile=CLIENT_PEM,  # Mutual TLS: the client proves its identity too
         tlsCAFile=CA_FILE,
         serverSelectionTimeoutMS=2000
     )
-    status = good_client.admin.command("serverStatus")
-    print(f"[+] SUCCESS: Authenticated via mTLS. WiredTiger Encryption Enabled: {status['storageEngine']['supportsCommittedReads']}")
+    # getCmdLineOpts returns the configuration mongod actually parsed at startup.
+    # Authorization is enabled only in Chapter 4, so no login is needed yet.
+    sec = good_client.admin.command("getCmdLineOpts")["parsed"].get("security", {})
+    print(f"[+] SUCCESS: Connected via mTLS. "
+          f"Encryption at Rest: {sec.get('enableEncryption', False)} "
+          f"({sec.get('encryptionCipherMode', 'AES256-CBC')})")
 
 if __name__ == "__main__":
     test_connections()
 ```
 
+Expected output:
+
+```text
+[*] Testing connection without client certificate...
+[+] SUCCESS: Connection rejected as expected.
+[*] Testing connection with valid mTLS certificate...
+[+] SUCCESS: Connected via mTLS. Encryption at Rest: True (AES256-GCM)
+```
+
 ## Blue Team Verification and Layer Limits {#sec-ch03-verify}
 
-Running `tcpdump` now yields encrypted TLS payloads. String analysis on `.wt` files returns zero matches.
+Re-run the Red Team checks against the hardened instance:
+
+```bash
+# 1. Sniffing: payloads are now TLS 1.3 application-data records (opaque bytes).
+sudo tcpdump -i lo port 27017 -nn -X -c 5
+
+# 2. Disk carving: COUNT the lines matching the PHI/IBAN pattern in the data files.
+sudo strings /var/lib/mongodb/collection-*.wt | grep -cE "MODERATE|[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}"
+
+# 3. Protocol check: a TLS 1.2 handshake must be refused.
+openssl s_client -connect 127.0.0.1:27017 -tls1_2 \
+  -CAfile ~/woodgrove-pki/woodgrove-ca.crt </dev/null 2>&1 | grep -o "alert protocol version"
+```
+
+Expected output (abridged):
+
+```text
+10:59:03.118274 IP 127.0.0.1.51602 > 127.0.0.1.27017: Flags [P.], seq 1:518, ack 1, length 517
+        0x0030:  1703 0301 fc8e 41d2 7a0b 93c4 5be1 0f6d  ......A.z...[..m
+        0x0040:  c2a9 77e5 1b04 9f3a d6b8 22e0 c1f3 5a90  ..w....:.."...Z.
+...
+0
+alert protocol version
+```
+
+The `0x17 0x03 0x03` prefix marks a TLS application-data record, `grep -c` returns `0` because the WiredTiger blocks are encrypted, and the TLS 1.2 handshake is refused.
 
 ::: {.callout-warning title="Layer Limitation"}
 Encryption at Rest protects data against static media theft or decommissioned drive exposure. Once the `mongod` process is running, authenticated database connections and database administrators can still read cleartext data in memory unless application-level cryptography is applied.

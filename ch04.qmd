@@ -8,35 +8,136 @@ Static credential mechanisms such as SCRAM-SHA-256 are susceptible to credential
 | :--- | :--- | :--- | :--- |
 | **Human Operators** | DBAs, Underwriters, Auditors | OIDC / OAuth2 + MFA | Short-lived tokens, mandatory 2FA. |
 | **Microservices** | KYC Portal, Billing Engine | Native X.509 Certificate Auth | Passwordless, tied to PKI identity. |
-| **Legacy Systems** | Mainframe Batch Jobs | Enterprise LDAP / PAM | Centralized directory sync. |
+| **Legacy Systems** | Mainframe Batch Jobs | Enterprise LDAP / PAM (deprecated, see below) | Centralized directory sync. |
+
+## Step 0: Bootstrap an Administrator Before Enabling Authorization {#sec-ch04-bootstrap}
+
+When `security.authorization` is first enabled, the database has no users. MongoDB's **localhost exception** allows a client connected through the loopback interface to create exactly one first user; after that the exception closes. We use it to create a break-glass administrator authenticated by its own X.509 certificate, signed by the CA from @sec-ch03-pki.
+
+```bash
+cd ~/woodgrove-pki
+
+# Personal certificate for the break-glass DBA identity (OU=DBA). Keep the
+# private key offline (e.g., on a hardware token) and use it only in emergencies.
+openssl genrsa -out dba-breakglass.key 2048
+openssl req -new -key dba-breakglass.key -out dba-breakglass.csr \
+    -subj "/C=US/ST=FL/L=Miami/O=Woodgrove Insurance/OU=DBA/CN=dba-breakglass"
+openssl x509 -req -in dba-breakglass.csr -CA woodgrove-ca.crt -CAkey woodgrove-ca.key \
+    -CAcreateserial -out dba-breakglass.crt -days 365 -extfile client.ext
+cat dba-breakglass.key dba-breakglass.crt > dba-breakglass.pem && chmod 600 dba-breakglass.pem
+
+# MongoDB stores X.509 user names in RFC 2253 order: most specific RDN (CN)
+# first, comma-separated, no spaces around "=". Always copy the name from here.
+openssl x509 -in dba-breakglass.crt -noout -subject -nameopt RFC2253
+```
+
+Expected output:
+
+```text
+Certificate request self-signature ok
+subject=C=US, ST=FL, L=Miami, O=Woodgrove Insurance, OU=DBA, CN=dba-breakglass
+subject=CN=dba-breakglass,OU=DBA,O=Woodgrove Insurance,L=Miami,ST=FL,C=US
+```
 
 ## Solution 1: 2FA for Human Operators via OIDC (MongoDB Enterprise) {#sec-ch04-oidc}
 
-MongoDB Enterprise supports OpenID Connect (OIDC) integration, allowing database authentication via enterprise Identity Providers (IdPs) like Azure AD or Okta with enforced Multi-Factor Authentication.
+MongoDB Enterprise supports OpenID Connect (OIDC) on Linux, allowing database authentication via enterprise Identity Providers (IdPs) such as Microsoft Entra ID, Okta, or Keycloak with enforced Multi-Factor Authentication. MFA is enforced by the IdP's sign-in policy; MongoDB only validates the signed, short-lived access token that the IdP issues afterwards.
 
-`/etc/mongod.conf` snippet:
+`/etc/mongod.conf` snippet (merged with the configuration from @sec-ch03-ear):
 
 ```yaml
 security:
+  # Every operation now requires an authenticated user with a matching role.
   authorization: enabled
-  authenticationMechanisms:
-    - MONGODB-OIDC
-    - MONGODB-X509
+
 setParameter:
+  # Allowed mechanisms (comma-separated). Omitting SCRAM-SHA-1/SCRAM-SHA-256
+  # disables password logins entirely. This is a server parameter, not a
+  # "security" option.
+  authenticationMechanisms: MONGODB-OIDC,MONGODB-X509
+  # JSON array with one object per Identity Provider.
   oidcIdentityProviders: |-
     [{
       "issuer": "https://auth.woodgrove.com/realms/insurance",
+      "audience": "mongodb-enterprise",
+      "authNamePrefix": "woodgrove",
       "clientId": "mongodb-enterprise",
       "requestScopes": ["openid", "profile", "email"],
       "authorizationClaim": "groups",
-      "matchUserNameRequirement": "false"
+      "supportsHumanFlows": true
     }]
 ```
 
-Human DBAs authenticate via the CLI using the standard browser flow:
+Field-by-field:
+
+| Field | Meaning |
+| :--- | :--- |
+| `issuer` | Base URL of the IdP; MongoDB downloads its signing keys (JWKS) from the issuer's discovery document. Must match the token's `iss` claim. |
+| `audience` | **Required.** Must match the token's `aud` claim, so tokens issued for other applications are rejected. |
+| `authNamePrefix` | **Required.** Unique label that namespaces this IdP's users and roles (`woodgrove/<name>`). |
+| `clientId` | OAuth client registered at the IdP; used by `mongosh` and Compass for the interactive (human) login flow. |
+| `requestScopes` | Extra scopes requested during the human flow. |
+| `authorizationClaim` | Token claim holding the user's groups. Each group `G` maps to a role named `woodgrove/G` in the `admin` database. |
+| `supportsHumanFlows` | `true` = interactive browser / device-code logins are allowed for this IdP. |
+
+Restart `mongod` with this configuration. Then, from a shell on the database server itself (so that the localhost exception applies), create the break-glass user and map the IdP group that DBAs belong to (`dba-team`) to database privileges:
+
+```javascript
+// Connected from the server itself (localhost exception), over mTLS:
+//   mongosh --host 127.0.0.1 --tls --tlsCAFile ~/woodgrove-pki/woodgrove-ca.crt \
+//           --tlsCertificateKeyFile ~/woodgrove-pki/dba-breakglass.pem
+
+// 1. FIRST user: the break-glass DBA. Creating it closes the localhost exception.
+db.getSiblingDB("$external").runCommand({
+  createUser: "CN=dba-breakglass,OU=DBA,O=Woodgrove Insurance,L=Miami,ST=FL,C=US",
+  roles: [{ role: "root", db: "admin" }]
+});
+
+// 2. Authenticate as that user for the next commands.
+db.getSiblingDB("$external").auth({ mechanism: "MONGODB-X509" });
+
+// 3. OIDC group mapping: members of the IdP group "dba-team" receive the
+//    privileges of the role "woodgrove/dba-team" (authNamePrefix + "/" + group).
+db.getSiblingDB("admin").createRole({
+  role: "woodgrove/dba-team",
+  privileges: [],
+  roles: [
+    { role: "clusterMonitor", db: "admin" },
+    { role: "dbAdmin", db: "woodgrove_insurance" }
+  ]
+});
+```
+
+Expected output:
+
+```text
+{ ok: 1 }
+{ ok: 1 }
+{ ok: 1 }
+```
+
+Human DBAs authenticate from `mongosh` using the IdP login flow. Because the server still enforces mutual TLS, the DBA's workstation must also present a client certificate: the device certificate becomes a second, independent factor alongside the MFA-protected IdP login.
 
 ```bash
-mongosh "mongodb://127.0.0.1:27017/?authMechanism=MONGODB-OIDC"
+# --oidcFlows=auth-code   opens the system browser (default; the IdP client must
+#                         allow the redirect URI http://localhost:27097/redirect)
+# --oidcFlows=device-auth prints a URL + code instead (headless jump hosts)
+mongosh "mongodb://127.0.0.1:27017/?authMechanism=MONGODB-OIDC&tls=true" \
+  --tlsCAFile ~/woodgrove-pki/woodgrove-ca.crt \
+  --tlsCertificateKeyFile ~/dba-workstation.pem \
+  --oidcFlows=device-auth \
+  --eval 'db.runCommand({connectionStatus: 1}).authInfo'
+```
+
+Expected output (after approving the login and the MFA prompt on the IdP page). The user name is `authNamePrefix` followed by the token's `sub` claim:
+
+```text
+Visit the following URL to complete authentication: https://auth.woodgrove.com/realms/insurance/device
+Enter the following code on that page: WDJB-MJHT
+{
+  authenticatedUsers: [ { user: 'woodgrove/9f1c7d2e-4b5a-4e1f-8c33-2a6d0f1b7e55', db: '$external' } ],
+  authenticatedUserRoles: [ { role: 'woodgrove/dba-team', db: 'admin' } ]
+}
 ```
 
 ## Solution 2: X.509 Authentication for Python Microservices {#sec-ch04-x509}
@@ -44,19 +145,37 @@ mongosh "mongodb://127.0.0.1:27017/?authMechanism=MONGODB-OIDC"
 Extract the exact RFC 2253 Subject Distinguished Name (DN) from the client certificate:
 
 ```bash
-openssl x509 -in python-client.crt -inform PEM -subject -noout
-# Output: subject=C = US, ST = FL, L = Miami, O = Woodgrove Insurance, OU = KYC Microservice, CN = svc-kyc-python
+# -nameopt RFC2253 prints the DN in the exact order and format MongoDB uses
+# for the user name (CN first). The default OpenSSL output (C first, spaces
+# around "=") does NOT match and would create a user nobody can log in as.
+openssl x509 -in python-client.crt -inform PEM -noout -subject -nameopt RFC2253
 ```
 
-Register the subject user inside the `$external` authentication database via `mongosh`:
+Expected output:
+
+```text
+subject=CN=svc-kyc-python,OU=KYC Microservice,O=Woodgrove Insurance,L=Miami,ST=FL,C=US
+```
+
+Register the subject user inside the `$external` authentication database via `mongosh` (authenticated as the break-glass DBA):
 
 ```javascript
+// $external is the virtual database for users whose credentials live outside
+// MongoDB (X.509 certificates, OIDC, LDAP, Kerberos). No password is stored.
 db.getSiblingDB("$external").runCommand({
-  createUser: "C=US,ST=FL,L=Miami,O=Woodgrove Insurance,OU=KYC Microservice,CN=svc-kyc-python",
+  // The user name is the certificate Subject DN in RFC 2253 format.
+  createUser: "CN=svc-kyc-python,OU=KYC Microservice,O=Woodgrove Insurance,L=Miami,ST=FL,C=US",
   roles: [
+    // Temporary broad role; Chapter 5 replaces it with a least-privilege role.
     { role: "readWrite", db: "woodgrove_insurance" }
   ]
 });
+```
+
+Expected output:
+
+```text
+{ ok: 1 }
 ```
 
 Execute X.509 authentication via Python (`test_x509_auth.py`):
@@ -64,10 +183,14 @@ Execute X.509 authentication via Python (`test_x509_auth.py`):
 ```python
 from pymongo import MongoClient
 
-CLIENT_PEM = "python-client.pem"
+CLIENT_PEM = "python-client.pem"   # Same certificate used for mTLS in Chapter 3
 CA_FILE = "woodgrove-ca.crt"
 
 client = MongoClient(
+    # authSource=$external : the user lives in the $external virtual database
+    # authMechanism=MONGODB-X509 : the TLS client certificate IS the credential;
+    #   the driver derives the user name from the certificate subject, so no
+    #   username or password appears anywhere in code or configuration.
     "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
     tls=True,
     tlsCertificateKeyFile=CLIENT_PEM,
@@ -75,13 +198,24 @@ client = MongoClient(
 )
 
 db = client["woodgrove_insurance"]
+# count_documents({}) requires the "find" privilege: it proves authorization works.
 doc_count = db.customers.count_documents({})
 print(f"[+] Authenticated via X.509. Accessible Customer Records: {doc_count}")
+```
+
+Expected output:
+
+```text
+[+] Authenticated via X.509. Accessible Customer Records: 100000
 ```
 
 ## Solution 3: LDAP / PAM Integration (Legacy Contexts) {#sec-ch04-ldap}
 
 For enterprise applications where certificates cannot be provisioned, MongoDB Enterprise supports SASL/LDAP binding directly to Active Directory.
+
+::: {.callout-warning title="LDAP Is Deprecated"}
+LDAP authentication and authorization were deprecated in MongoDB 8.0 and remain deprecated in 9.0; MongoDB has announced removal in a future release. Treat LDAP/PAM as a migration bridge only and plan to move legacy workloads to X.509 or OIDC (Workload Identity Federation). If LDAP authorization is still configured, consider setting the 9.0 parameter `useInternalAuthzForX509: true` so that X.509-authenticated services keep using the internal roles defined in this book rather than LDAP group lookups.
+:::
 
 ::: {.callout-note title="MongoDB Atlas Equivalent"}
 Atlas replaces manual LDAP/OIDC configuration files with Workforce Identity Federation, managed X.509 certificate generation, and native integration with AWS IAM database authentication.
@@ -100,6 +234,8 @@ CLIENT_PEM = "python-client.pem"
 
 def run_auth_tests():
     print("[*] Test 1: Anonymous Connection Attempt...")
+    # A valid certificate gets the client through the TLS handshake, but no
+    # authMechanism is given, so the session stays UNAUTHENTICATED.
     c1 = MongoClient(
         "mongodb://127.0.0.1:27017/",
         tls=True,
@@ -110,8 +246,9 @@ def run_auth_tests():
     try:
         c1.woodgrove_insurance.customers.find_one()
         print("[-] FAIL: Anonymous read succeeded.")
-    except OperationFailure:
-        print("[+] PASS: Anonymous read blocked.")
+    except OperationFailure as e:
+        # Expected: error code 13 (Unauthorized) - authentication != authorization.
+        print(f"[+] PASS: Anonymous read blocked (code {e.code}).")
 
     print("[*] Test 2: Valid X.509 Identity Connection...")
     c2 = MongoClient(
@@ -128,4 +265,13 @@ def run_auth_tests():
 
 if __name__ == "__main__":
     run_auth_tests()
+```
+
+Expected output:
+
+```text
+[*] Test 1: Anonymous Connection Attempt...
+[+] PASS: Anonymous read blocked (code 13).
+[*] Test 2: Valid X.509 Identity Connection...
+[+] PASS: Valid X.509 identity granted access.
 ```

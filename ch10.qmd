@@ -15,9 +15,15 @@ BSON documents repeat field names in every stored record. Replacing long keys (`
 from pydantic import BaseModel, Field, ConfigDict
 
 class ObfuscatedBaseModel(BaseModel):
+    # populate_by_name=True: application code can build models with readable
+    # names (smoker=True) while data loaded from MongoDB uses the aliases
+    # (f01=True). Pydantic 2.11+ also offers the equivalent
+    # validate_by_name=True / validate_by_alias=True settings.
     model_config = ConfigDict(populate_by_name=True)
 
 class HealthProfileObf(ObfuscatedBaseModel):
+    # The alias is the key actually stored in BSON. Keep the alias table in
+    # source control only - never document it inside the database.
     id: str = Field(alias="_id")
     customer_id: str = Field(alias="f00")
     smoker: bool = Field(alias="f01")
@@ -25,11 +31,29 @@ class HealthProfileObf(ObfuscatedBaseModel):
 
     @classmethod
     def resolve_alias(cls, field_name: str) -> str:
+        # model_fields maps Python attribute names to FieldInfo objects;
+        # fall back to the name itself for fields without an alias.
         return cls.model_fields[field_name].alias or field_name
 
-# Query construction helper
+# Query construction helper: developers write readable names...
 query = {HealthProfileObf.resolve_alias("smoker"): True}
-# Resulting database query payload: {"f01": True}
+print(f"[+] Query sent to MongoDB: {query}")
+
+# ...and documents are serialized with the opaque keys before insert_one().
+profile = HealthProfileObf(id="hp-01", customer_id="usr-01", smoker=True, bmi=27.4)
+print(f"[+] Stored document: {profile.model_dump(by_alias=True)}")
+
+# Reading back: the raw BSON keys are validated into readable attributes.
+loaded = HealthProfileObf.model_validate({"_id": "hp-01", "f00": "usr-01", "f01": True, "f02": 27.4})
+print(f"[+] Application view: smoker={loaded.smoker}, bmi={loaded.bmi}")
+```
+
+Expected output:
+
+```text
+[+] Query sent to MongoDB: {'f01': True}
+[+] Stored document: {'_id': 'hp-01', 'f00': 'usr-01', 'f01': True, 'f02': 27.4}
+[+] Application view: smoker=True, bmi=27.4
 ```
 
 ## Red Team Lab: Schema Inference Attack and Countermeasures {#sec-ch10-inference}
@@ -37,23 +61,39 @@ query = {HealthProfileObf.resolve_alias("smoker"): True}
 `redteam_schema_inference.py`:
 
 ```python
+# Typical first step of automated exfiltration tooling: classify fields by
+# the SHAPE of their values when the field names give nothing away.
 import re
 
 def infer_schema_from_document(doc: dict):
     inferred = {}
     for k, v in doc.items():
         val_str = str(v)
+        # IBAN: 2-letter country code, 2 check digits, 11-30 alphanumerics.
         if re.match(r"^[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}$", val_str):
             inferred[k] = "LIKELY_IBAN"
+        # US Social Security Number: 3-2-4 digits.
         elif re.match(r"^[0-9]{3}-[0-9]{2}-[0-9]{4}$", val_str):
             inferred[k] = "LIKELY_US_SSN"
         else:
+            # Otherwise fall back to the Python type name.
             inferred[k] = type(v).__name__
     return inferred
 
-# Test with obfuscated doc containing encrypted field
+# 1. Obfuscated names but PLAINTEXT values: the value patterns betray the data.
+plain_doc = {"_id": "123", "f00": "usr-01", "f01": "GB82WEST12345698765432", "f02": "512-38-0921"}
+print(f"[!] Obfuscated names only : {infer_schema_from_document(plain_doc)}")
+
+# 2. Obfuscated names AND CSFLE-encrypted values (BinData subtype 6).
 sample_doc = {"_id": "123", "f00": "usr-01", "f01": "BinData(6, 'a8f9c1...')"}
-print(f"[+] Inferred Schema Profile: {infer_schema_from_document(sample_doc)}")
+print(f"[+] Obfuscated + encrypted: {infer_schema_from_document(sample_doc)}")
+```
+
+Expected output:
+
+```text
+[!] Obfuscated names only : {'_id': 'str', 'f00': 'str', 'f01': 'LIKELY_IBAN', 'f02': 'LIKELY_US_SSN'}
+[+] Obfuscated + encrypted: {'_id': 'str', 'f00': 'str', 'f01': 'str'}
 ```
 
 ::: {.callout-tip title="Blue Team Lesson"}

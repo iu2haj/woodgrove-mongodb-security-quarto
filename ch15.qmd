@@ -28,15 +28,56 @@
 
 | Security Verification Domain | Mandatory Production Standard | Verification Method | Status |
 | :--- | :--- | :--- | :---: |
-| **Network Security** | TLS 1.3 enforced; `allowConnectionsWithoutCertificates: false`. | `nmap --script ssl-enum-ciphers` | [ ] PASSED |
-| **Identity & Access** | SCRAM disabled; X.509 microservice auth; human OIDC + MFA. | `mongosh` auth test suite | [ ] PASSED |
+| **Network Security** | TLS 1.3 only (`disabledProtocols: TLS1_0,TLS1_1,TLS1_2`); `allowConnectionsWithoutCertificates: false`. | `nmap --script ssl-enum-ciphers` | [ ] PASSED |
+| **Identity & Access** | SCRAM disabled (`authenticationMechanisms: MONGODB-OIDC,MONGODB-X509`); X.509 microservice auth; human OIDC + MFA; no LDAP dependency (deprecated). | `getParameter` + `mongosh` auth test suite | [ ] PASSED |
 | **Least Privilege** | Zero default administrative roles assigned to application accounts. | Audit of `admin.system.users` | [ ] PASSED |
-| **Encryption at Rest** | WiredTiger `AES-256-GCM` enabled via KMIP / Cloud KMS. | `db.serverStatus().storageEngine` | [ ] PASSED |
-| **Application Protection** | CSFLE / QE implemented on PII, PHI, and IBAN fields. | DB document raw inspect | [ ] PASSED |
+| **Encryption at Rest** | WiredTiger `AES256-GCM` enabled via KMIP. | `getCmdLineOpts` (`parsed.security`) | [ ] PASSED |
+| **Application Protection** | CSFLE / QE implemented on PII, PHI, and IBAN fields; Automatic Encryption Shared Library 9.0+ (no `mongocryptd`). | DB document raw inspect | [ ] PASSED |
 | **Crypto-Shredding** | Per-customer DEK architecture configured for GDPR Art. 17. | Key destruction verification test | [ ] PASSED |
 | **Data Obfuscation** | Collection and field name obfuscation mappings deployed. | Static analysis on BSON payloads | [ ] PASSED |
-| **Audit Logging** | Targeted JSON logging active; remote WORM syslog shipping enabled. | Trigger test audit log event | [ ] PASSED |
+| **Audit Logging** | Targeted JSON logging active (`auditAuthorizationSuccess` for sensitive namespaces); remote WORM syslog shipping enabled. | Trigger test audit log event | [ ] PASSED |
 | **Threat Detection** | Change Stream and Audit monitoring daemons active with SOC webhook. | Synthetic attack simulation | [ ] PASSED |
+
+Most of the server-side rows can be verified in one `mongosh` session (authenticated as the break-glass DBA):
+
+```javascript
+// Effective configuration as parsed by mongod at startup.
+const p = db.adminCommand({ getCmdLineOpts: 1 }).parsed;
+
+({
+  // Network Security
+  tlsMode: p.net.tls.mode,
+  disabledProtocols: p.net.tls.disabledProtocols,
+  clientCertRequired: !p.net.tls.allowConnectionsWithoutCertificates,
+  // Encryption at Rest
+  encryptionEnabled: p.security.enableEncryption,
+  cipher: p.security.encryptionCipherMode,
+  // Identity & Access: SCRAM must not be listed
+  authMechanisms: db.adminCommand({ getParameter: 1, authenticationMechanisms: 1 }).authenticationMechanisms,
+  // Audit Logging
+  auditDestination: p.auditLog.destination,
+  // Least Privilege: application users holding built-in broad roles (should be empty)
+  broadRoleUsers: db.getSiblingDB("admin").system.users.find(
+    { "roles.role": { $in: ["root", "readWriteAnyDatabase", "dbOwner", "readWrite"] }, user: { $not: /OU=DBA/ } },
+    { user: 1, _id: 0 }
+  ).toArray()
+});
+```
+
+Expected output:
+
+```text
+{
+  tlsMode: 'requireTLS',
+  disabledProtocols: 'TLS1_0,TLS1_1,TLS1_2',
+  clientCertRequired: true,
+  encryptionEnabled: true,
+  cipher: 'AES256-GCM',
+  authMechanisms: [ 'MONGODB-OIDC', 'MONGODB-X509' ],
+  auditDestination: 'file',
+  broadRoleUsers: []
+}
+```
 
 ## Conclusion {#sec-ch15-conclusion}
 

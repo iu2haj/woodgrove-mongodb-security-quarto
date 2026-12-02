@@ -2,12 +2,14 @@
 
 ## Limits of CSFLE and QE Architecture {#sec-ch07-arch}
 
-While CSFLE supports deterministic equality checks, it cannot perform range operations (`$gt`, `$lt`, `$gte`, `$lte`) on encrypted values without exposing plaintext to the server. Queryable Encryption (QE) addresses this by introducing expressive queries on randomized encrypted data using state-of-the-art fast searchable encryption schemes.
+While CSFLE supports deterministic equality checks, it cannot perform range operations (`$gt`, `$lt`, `$gte`, `$lte`) on encrypted values without exposing plaintext to the server. Queryable Encryption (QE) addresses this by introducing expressive queries on randomized encrypted data using structured encryption schemes. In MongoDB 9.0, QE supports **equality** and **range** queries, and **prefix**, **suffix**, and **substring** queries on encrypted strings (generally available since 9.0).
 
-QE maintains internal metadata collections alongside the main data collection:
+QE requires a replica set or sharded cluster and maintains two internal metadata collections for every encrypted collection:
 
-- `enxcol_*.esc`: Encrypted Search Collection (encodes search tokens).
-- `enxcol_*.ecoc`: Encrypted Offset Collection (maintains state mapping).
+- `enxcol_.<collection>.esc`: Encrypted State Collection, which records how many times each encrypted value has been inserted so that search tokens can be derived.
+- `enxcol_.<collection>.ecoc`: Encrypted Compaction Collection, which accumulates state changes until compaction (@sec-ch12-qe) merges them into the ESC.
+
+Every encrypted document also gains a `__safeContent__` array of opaque tags that the server matches against query tokens. Applications must never modify this field.
 
 ## Designing QE Fields for Woodgrove Insurance {#sec-ch07-design}
 
@@ -19,70 +21,166 @@ For Woodgrove Insurance, we configure Queryable Encryption for three sensitive d
 
 ## Python Lab: Encrypted Range Queries on Income and BMI {#sec-ch07-lab}
 
+Prerequisites are the same as @sec-ch06-lab: `pymongo[encryption]`, the Automatic Encryption Shared Library 9.0+, and the `master-key.bin` local CMK created there.
+
 `qe_woodgrove.py`:
 
 ```python
-import os
 from pymongo import MongoClient
 from pymongo.encryption import ClientEncryption
+from pymongo.encryption_options import AutoEncryptionOpts
 
-KMS_PROVIDERS = {"local": {"key": os.urandom(96)}}
+# Re-use the lab CMK persisted in Chapter 6 (96-byte "local" key).
+with open("master-key.bin", "rb") as f:
+    KMS_PROVIDERS = {"local": {"key": f.read()}}
 KEY_VAULT_NS = "encryption.__keyVault"
+CRYPT_SHARED_LIB = "/opt/mongodb/crypt_shared/lib/mongo_crypt_v1.so"
 
-client = MongoClient(
-    "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
-    tls=True,
-    tlsCertificateKeyFile="python-client.pem",
-    tlsCAFile="woodgrove-ca.crt"
-)
+URI = "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509"
+TLS_OPTS = dict(tls=True, tlsCAFile="woodgrove-ca.crt", tlsCertificateKeyFile="dba-breakglass.pem")
 
-client_encryption = ClientEncryption(KMS_PROVIDERS, KEY_VAULT_NS, client, client.codec_options)
-dek_id = client_encryption.create_data_key("local", key_alt_names=["qe_dek"])
-
-# Define QE Fields Map
-ENCRYPTED_FIELDS_MAP = {
-    "woodgrove_insurance.health_profiles_qe": {
-        "fields": [
-            {
-                "path": "bmi",
-                "bsonType": "double",
-                "keyId": dek_id,
-                "queries": [
-                    {
-                        "queryType": "range",
-                        "min": 10.0,
-                        "max": 60.0,
-                        "precision": 1,
-                        "sparsity": 2
-                    }
-                ]
-            },
-            {
-                "path": "annual_income",
-                "bsonType": "double",
-                "keyId": dek_id,
-                "queries": [
-                    {
-                        "queryType": "range",
-                        "min": 0.0,
-                        "max": 500000.0,
-                        "precision": 0,
-                        "sparsity": 2
-                    }
-                ]
-            }
-        ]
-    }
+# ---------------------------------------------------------------------------
+# 1. Encrypted fields definition.
+#    "keyId": None asks create_encrypted_collection() to generate one DEK per
+#    field. QE requires a DISTINCT key for every encrypted field.
+# ---------------------------------------------------------------------------
+ENCRYPTED_FIELDS = {
+    "fields": [
+        {
+            "path": "bmi",
+            "bsonType": "double",
+            "keyId": None,
+            "queries": [{
+                "queryType": "range",
+                # Bounds of the indexed domain: values outside [min, max] are rejected.
+                "min": 10.0,
+                "max": 60.0,
+                # Digits after the decimal point that are indexed (27.4 -> 274).
+                # Required for double/decimal range fields.
+                "precision": 1,
+                # Trade-off between query speed and storage: higher sparsity =
+                # fewer tokens stored per value, more work per query (default 2).
+                "sparsity": 2
+            }]
+        },
+        {
+            "path": "annual_income",
+            "bsonType": "double",
+            "keyId": None,
+            "queries": [{
+                "queryType": "range",
+                "min": 0.0,
+                "max": 500000.0,
+                "precision": 0,     # Index whole currency units only
+                "sparsity": 2
+            }]
+        },
+        {
+            "path": "tax_id",
+            "bsonType": "string",
+            "keyId": None,
+            "queries": [{"queryType": "equality"}]
+        }
+    ]
 }
 
-# Create encrypted collection schema on the database
-client_encryption.create_encrypted_collection(
-    client["woodgrove_insurance"],
-    "health_profiles_qe",
-    ENCRYPTED_FIELDS_MAP["woodgrove_insurance.health_profiles_qe"]
-)
+# ---------------------------------------------------------------------------
+# 2. Key-custodian step: create the collection, its DEKs and the
+#    enxcol_.health_profiles_qe.esc/.ecoc metadata collections.
+# ---------------------------------------------------------------------------
+admin_client = MongoClient(URI, **TLS_OPTS)
+client_encryption = ClientEncryption(KMS_PROVIDERS, KEY_VAULT_NS, admin_client, admin_client.codec_options)
 
-print("[+] Encrypted Queryable collection initialized with Range indexing.")
+db_admin = admin_client["woodgrove_insurance"]
+if "health_profiles_qe" not in db_admin.list_collection_names():
+    # Returns the new collection and the field map with the generated keyIds.
+    # The encryptedFields document is stored server-side in the collection
+    # options, so every QE-enabled client discovers it automatically.
+    _, efields = client_encryption.create_encrypted_collection(
+        db_admin, "health_profiles_qe", ENCRYPTED_FIELDS, kms_provider="local"
+    )
+    print(f"[+] Encrypted collection created with {len(efields['fields'])} encrypted fields.")
+
+# ---------------------------------------------------------------------------
+# 3. Auto-encrypting client. No schema map is needed: the driver reads the
+#    collection's encryptedFields from the server (listCollections).
+#    In production this would run as an underwriting identity holding
+#    role_underwriter_health, not as the break-glass DBA.
+# ---------------------------------------------------------------------------
+qe_client = MongoClient(
+    URI,
+    auto_encryption_opts=AutoEncryptionOpts(
+        KMS_PROVIDERS, KEY_VAULT_NS,
+        crypt_shared_lib_path=CRYPT_SHARED_LIB,
+        crypt_shared_lib_required=True
+    ),
+    **TLS_OPTS
+)
+coll = qe_client["woodgrove_insurance"]["health_profiles_qe"]
+
+# Plaintext in, ciphertext stored. Each insert also writes ESC/ECOC entries.
+if coll.count_documents({}) == 0:
+    coll.insert_many([
+        {"_id": "hp-01", "tax_id": "TX123456789", "bmi": 22.5, "annual_income": 48000.0},
+        {"_id": "hp-02", "tax_id": "TX987654321", "bmi": 31.2, "annual_income": 95000.0},
+        {"_id": "hp-03", "tax_id": "TX555000111", "bmi": 36.8, "annual_income": 152000.0},
+    ])
+
+# Range query: the driver turns {"$gte": 30.0} into encrypted range tokens.
+# The server compares tokens with __safeContent__ and never sees 30.0.
+high_risk = coll.find({"bmi": {"$gte": 30.0}}, {"_id": 1, "bmi": 1})
+print("[+] Underwriting tier BMI >= 30:", [(d["_id"], d["bmi"]) for d in high_risk])
+
+# Combined range on income (pension eligibility band).
+eligible = coll.find({"annual_income": {"$gte": 50000.0, "$lte": 200000.0}}, {"_id": 1})
+print("[+] Pension band 50k-200k:", [d["_id"] for d in eligible])
+
+# Encrypted equality on tax_id.
+print("[+] Equality match:", coll.find_one({"tax_id": "TX987654321"}, {"_id": 1}))
+```
+
+Expected output (first run):
+
+```text
+[+] Encrypted collection created with 3 encrypted fields.
+[+] Underwriting tier BMI >= 30: [('hp-02', 31.2), ('hp-03', 36.8)]
+[+] Pension band 50k-200k: ['hp-02', 'hp-03']
+[+] Equality match: {'_id': 'hp-02'}
+```
+
+Inspect what the server actually stores, from a `mongosh` session without encryption options:
+
+```javascript
+use woodgrove_insurance;
+
+// The data collection plus the two QE metadata collections.
+db.getCollectionNames().filter(n => n.includes("health_profiles_qe"));
+
+// Raw document: encrypted fields are BinData subtype 6; __safeContent__
+// holds the server-side match tags (one per indexed token of the value).
+db.health_profiles_qe.findOne({ _id: "hp-02" });
+```
+
+Expected output (abridged):
+
+```text
+switched to db woodgrove_insurance
+[
+  'enxcol_.health_profiles_qe.ecoc',
+  'enxcol_.health_profiles_qe.esc',
+  'health_profiles_qe'
+]
+{
+  _id: 'hp-02',
+  tax_id: Binary.createFromBase64('DqxNe1nGq0Wqk3vV0ZHn...', 6),
+  bmi: Binary.createFromBase64('D9Q2bWb8lE2xg6m7l0Zc...', 6),
+  annual_income: Binary.createFromBase64('Dz1kV7xYbUq3Lk9P0aQe...', 6),
+  __safeContent__: [
+    Binary.createFromBase64('3n6X2c1u7mQe...', 0),
+    Binary.createFromBase64('fQe7l0Zc9k2Y...', 0),
+    ...
+  ]
+}
 ```
 
 ## Red Team vs. Blue Team: Leakage Comparison (CSFLE vs. QE) {#sec-ch07-leakage}
@@ -93,8 +191,8 @@ Comparing query execution traces and WiredTiger page inspections:
 | :--- | :--- | :--- |
 | **Equality Query Payload** | Exposes static hash pattern on deterministic fields. | Distinct search tokens generated per query context. |
 | **Range Operations** | Unsupported (requires client-side scan). | Native range evaluation via encrypted index tokens. |
-| **Storage Overhead** | Standard document overhead. | Additional storage for internal `.esc` and `.ecoc` state collections. |
+| **Storage Overhead** | Standard document overhead. | `__safeContent__` tags per document plus the `.esc` and `.ecoc` metadata collections. |
 
 ::: {.callout-note title="MongoDB Atlas Equivalent"}
-Atlas manages Queryable Encryption metadata compaction natively. Operators can execute `compactStructuredEncryptionData` on Atlas clusters to optimize state index storage.
+Queryable Encryption works identically on Atlas, which hosts the encrypted data, key vault, and metadata collections. Operators run `compactStructuredEncryptionData` from a QE-enabled client (@sec-ch12-qe) to keep the metadata collections compact.
 :::

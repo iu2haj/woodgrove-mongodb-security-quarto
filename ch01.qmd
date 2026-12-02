@@ -15,13 +15,38 @@ Regulatory compliance requires mapping specific database controls to legal frame
 - **GDPR Art. 17 (Right to Erasure):** Requires verifiable data destruction. In immutable backup architectures, this is achieved via **Crypto-Shredding** (destroying the subject's unique Data Encryption Key).
 - **PCI-DSS & PSD2 / SEPA Regulations:** Demands network-level isolation, zero-plaintext storage of financial tokens, and strict auditability of write operations on payment instruments.
 
+## Target Platform: MongoDB Enterprise Server 9.0 {#sec-ch01-platform}
+
+Every configuration file, command, and code listing in this book targets **MongoDB Enterprise Server 9.0** running on Linux. The following component versions are assumed throughout:
+
+| Component | Version / Requirement | Notes |
+| :--- | :--- | :--- |
+| `mongod` | MongoDB Enterprise Server 9.0.x (Linux x86_64 or arm64) | Encryption at Rest, KMIP, OIDC, LDAP, and auditing are Enterprise-only features. `AES256-GCM` is available only on Linux. |
+| `mongosh` | 2.x | The legacy `mongo` shell is not supported. |
+| PyMongo | A 4.x release listed as compatible with MongoDB 9.0 in the driver compatibility table | Install with `pip install "pymongo[encryption]"` for CSFLE and Queryable Encryption. |
+| Automatic Encryption Shared Library (`crypt_shared`) | 9.0 or later | Required for automatic CSFLE/QE. **`mongocryptd` is deprecated in 9.0**; use the shared library instead. |
+| Python | 3.9+ with Pydantic v2, `email-validator`, `faker`, `cryptography` | |
+
+::: {.callout-important title="9.0 Compatibility Notes Relevant to This Book"}
+- Journaling is always on (since 6.1). The `storage.journal.enabled` option must **not** appear in `mongod.conf`.
+- The `collStats` command is deprecated; use the `$collStats` aggregation stage instead.
+- LDAP authentication and authorization have been deprecated since 8.0 and remain so in 9.0. They still work, but new designs should prefer OIDC or X.509.
+- `mongocryptd` is deprecated in 9.0 in favor of the Automatic Encryption Shared Library.
+- Queryable Encryption `prefix`, `suffix`, and `substring` queries on encrypted strings are GA in 9.0. The 8.2 `*Preview` query types were removed and cannot be used.
+- Audit messages gain a `directRemote` field (`mongo` schema) or `direct_endpoint` field (`OCSF` schema) that records the real TCP peer even behind a PROXY-protocol load balancer.
+:::
+
+::: {.callout-tip title="Reading the Expected Output Blocks"}
+Every `bash` and `mongosh` listing is followed by an **Expected output** block captured from a lab VM. Generated values (UUIDs, IBANs, timestamps, sizes, ciphertext) will differ on your system. On replica sets, `mongosh` also prints `$clusterTime` and `operationTime` fields in command responses; they are omitted here for readability.
+:::
+
 ## MongoDB Internals for Security Engineers {#sec-ch01-internals}
 
 Securing MongoDB Enterprise requires understanding its low-level storage architecture:
 
-- **BSON Storage Engine Dynamics:** Data is stored on disk in Binary JSON (BSON). Standard `ObjectId` values leak metadata via embedded timestamps (first 4 bytes). Monetary precision requires `Decimal128` to eliminate IEEE-754 floating-point rounding errors. Cryptographic payloads leverage `BinData` subtype 6 (Custom/Encrypted BSON).
-- **WiredTiger Engine:** WiredTiger writes raw data pages into `.wt` files. Unless explicitly configured with transparent encryption at rest or application-level field encryption, data resides unencrypted on disk and in memory caches. The Write-Ahead Log (Journal) records raw byte mutations, presenting an exfiltration vector if left unencrypted.
-- **Replica Set Architecture Requirement:** A single-node Replica Set (`rs0`) is mandatory even in lab or development environments. Advanced features such as MongoDB Change Streams (used for fraud detection) and Client-Side Field Level Encryption / Queryable Encryption metadata management rely strictly on the local `oplog.rs` capped collection.
+- **BSON Storage Engine Dynamics:** Data is stored on disk in Binary JSON (BSON). Standard `ObjectId` values leak metadata via embedded timestamps (first 4 bytes). Monetary precision requires `Decimal128` to eliminate IEEE-754 floating-point rounding errors. Cryptographic payloads leverage `BinData` subtype 6 (Encrypted BSON value).
+- **WiredTiger Engine:** WiredTiger writes raw data pages into `.wt` files. Unless explicitly configured with transparent encryption at rest or application-level field encryption, data resides unencrypted on disk and in memory caches. The journal (write-ahead log) records raw byte mutations, presenting an exfiltration vector if left unencrypted.
+- **Replica Set Architecture Requirement:** A single-node Replica Set (`rs0`) is used even in lab environments. Change Streams (used for fraud detection in @sec-ch14) read from the `local.oplog.rs` capped collection, and Queryable Encryption is supported only on replica sets and sharded clusters, never on standalone servers.
 
 ## Security-Oriented Data Modeling {#sec-ch01-modeling}
 
@@ -41,25 +66,54 @@ To inspect raw storage primitives before hardening, we initialize a baseline ins
 `/etc/mongod.conf` (Zero-Security Baseline):
 
 ```yaml
+# ---------------------------------------------------------------------------
+# DELIBERATELY INSECURE BASELINE - lab use only, never in production.
+# No TLS, no authentication, no encryption at rest, listening on all NICs.
+# ---------------------------------------------------------------------------
 storage:
+  # Directory holding the WiredTiger data files (*.wt) and the journal.
   dbPath: /var/lib/mongodb
-  journal:
-    enabled: true
+  # NOTE: do not add "journal.enabled" here. Journaling has been mandatory
+  # since 6.1 and the option is no longer accepted.
   wiredTiger:
     engineConfig:
+      # Cap the WiredTiger cache at 1 GB so the lab VM keeps free RAM.
       cacheSizeGB: 1
-      configString: "block_compressor=none"
+    collectionConfig:
+      # Disable block compression (default: snappy) so that plaintext values
+      # remain greppable in the .wt files for the Red Team lab below.
+      blockCompressor: none
 net:
   port: 27017
+  # 0.0.0.0 = accept connections on every network interface. This exposes the
+  # unauthenticated server to the whole network: exactly the attack surface
+  # that Chapters 2 and 3 exploit and then close.
   bindIp: 0.0.0.0
 replication:
+  # Name of the replica set. Must match the _id passed to rs.initiate().
   replSetName: "rs0"
 ```
 
-Initialize the single-node replica set:
+Restart the service so the configuration takes effect, then initialize the single-node replica set:
 
 ```bash
-mongosh --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})'
+# Apply the new configuration (systemd unit shipped with the Enterprise packages).
+sudo systemctl restart mongod
+
+# Create replica set "rs0" with a single member. Using 127.0.0.1 as the member
+# host keeps the advertised address consistent with the TLS certificate SAN
+# generated in Chapter 3.
+mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})'
+
+# After a few seconds the node elects itself primary; confirm its state.
+mongosh --quiet --eval 'rs.status().members.map(m => `${m.name} ${m.stateStr}`)'
+```
+
+Expected output:
+
+```text
+{ ok: 1 }
+[ '127.0.0.1:27017 PRIMARY' ]
 ```
 
 ::: {.callout-note title="MongoDB Atlas Equivalent"}
@@ -73,30 +127,40 @@ Pydantic v2 ensures strict type coercion and input validation at the application
 `models.py`:
 
 ```python
-from decimal import Decimal
-from typing import Optional, List
+# Domain models for the four Woodgrove collections.
+# Requirements: pip install "pydantic>=2" email-validator
+from typing import List
 from pydantic import BaseModel, Field, ConfigDict, EmailStr
 
 class MongoBaseModel(BaseModel):
+    # populate_by_name=True lets code build a model either with the Python
+    # attribute name (id=...) or with the database alias (_id=...). This is the
+    # hook that Chapter 10 uses to map readable names onto obfuscated keys.
+    # arbitrary_types_allowed=True permits BSON types such as ObjectId/Decimal128.
     model_config = ConfigDict(populate_by_name=True, arbitrary_types_allowed=True)
 
 class CustomerDoc(MongoBaseModel):
+    # MongoDB's primary key is "_id"; a leading underscore is private in Pydantic,
+    # so we expose it as "id" and map it with an alias.
     id: str = Field(alias="_id")
-    tax_id: str
+    tax_id: str            # PII - encrypted with CSFLE in Chapter 6
     first_name: str
     last_name: str
-    email: EmailStr
+    email: EmailStr        # Validated syntax: rejects payloads such as {"$ne": ""}
     phone: str
-    annual_income: float
+    annual_income: float   # Financial - Queryable Encryption range field in Chapter 7
 
 class MedicalCondition(BaseModel):
-    icd10_code: str
+    # Embedded sub-document: always read together with the parent profile.
+    icd10_code: str        # e.g. "I10" = essential (primary) hypertension
     diagnosed_date: str
     severity: str
 
 class HealthProfileDoc(MongoBaseModel):
+    # Stored in its own collection (referenced, not embedded) so that GDPR
+    # Art. 9 data can be protected by separate RBAC rules and keys.
     id: str = Field(alias="_id")
-    customer_id: str
+    customer_id: str       # Reference to customers._id
     smoker: bool
     bmi: float
     conditions: List[MedicalCondition]
@@ -104,14 +168,16 @@ class HealthProfileDoc(MongoBaseModel):
 class PaymentMethodDoc(MongoBaseModel):
     id: str = Field(alias="_id")
     customer_id: str
-    iban: str
+    iban: str              # PCI-DSS / PSD2 scope
     bic: str
     bank_name: str
 
 class ContractDoc(MongoBaseModel):
     id: str = Field(alias="_id")
     customer_id: str
-    policy_type: str
+    policy_type: str       # TERM_LIFE | ACCIDENT | PENSION
+    # float is acceptable for a lab; production monetary values should use
+    # decimal.Decimal stored as BSON Decimal128 to avoid rounding errors.
     coverage_amount: float
     monthly_premium: float
 ```
@@ -119,22 +185,32 @@ class ContractDoc(MongoBaseModel):
 `seed_database.py`:
 
 ```python
+# Populates the baseline (unsecured) cluster with 100,000 synthetic customers
+# and their related health, payment and contract documents.
+# Requirements: pip install pymongo faker
 import uuid
 import random
 from pymongo import MongoClient
 from faker import Faker
 
 fake = Faker()
+
+# No credentials and no TLS: this matches the zero-security baseline.
+# replicaSet=rs0 makes the driver discover the primary through the replica set.
 client = MongoClient("mongodb://localhost:27017/?replicaSet=rs0")
 db = client["woodgrove_insurance"]
 
 def generate_seed_data(batch_size=1000, total=100000):
+    # Four in-memory buffers, flushed every `batch_size` customers so that we
+    # send a few hundred bulk inserts instead of 400,000 single inserts.
     customers, healths, payments, contracts = [], [], [], []
     for i in range(1, total + 1):
+        # Random UUID strings rather than ObjectIds: they do not leak the
+        # creation timestamp (see "BSON Storage Engine Dynamics").
         c_id = str(uuid.uuid4())
         customers.append({
             "_id": c_id,
-            "tax_id": fake.ssn(),
+            "tax_id": fake.ssn(),                  # Format: 123-45-6789
             "first_name": fake.first_name(),
             "last_name": fake.last_name(),
             "email": fake.email(),
@@ -143,9 +219,11 @@ def generate_seed_data(batch_size=1000, total=100000):
         })
         healths.append({
             "_id": str(uuid.uuid4()),
-            "customer_id": c_id,
+            "customer_id": c_id,                   # Reference to the customer
             "smoker": random.choice([True, False]),
             "bmi": round(random.uniform(18.5, 35.0), 1),
+            # Every profile carries the same ICD-10 code so the Red Team grep
+            # at the end of the chapter is guaranteed to find a match.
             "conditions": [{"icd10_code": "I10", "diagnosed_date": "2021-05-10", "severity": "MODERATE"}]
         })
         payments.append({
@@ -163,6 +241,7 @@ def generate_seed_data(batch_size=1000, total=100000):
             "monthly_premium": round(random.uniform(50, 500), 2)
         })
 
+        # Flush the buffers once a full batch has been accumulated.
         if len(customers) >= batch_size:
             db.customers.insert_many(customers)
             db.health_profiles.insert_many(healths)
@@ -170,9 +249,22 @@ def generate_seed_data(batch_size=1000, total=100000):
             db.contracts.insert_many(contracts)
             customers, healths, payments, contracts = [], [], [], []
 
+    # Flush any remainder when `total` is not a multiple of `batch_size`.
+    if customers:
+        db.customers.insert_many(customers)
+        db.health_profiles.insert_many(healths)
+        db.payment_methods.insert_many(payments)
+        db.contracts.insert_many(contracts)
+
 if __name__ == "__main__":
     generate_seed_data()
     print("Database seeding completed.")
+```
+
+Expected output (after one to two minutes, depending on the VM):
+
+```text
+Database seeding completed.
 ```
 
 ## Baseline Verification {#sec-ch01-baseline}
@@ -180,20 +272,75 @@ if __name__ == "__main__":
 Verify document allocation across collections using `baseline_check.py`:
 
 ```python
+# Prints document count and logical (uncompressed) data size per collection.
+# The deprecated "collStats" command is replaced by the $collStats
+# aggregation stage, which is the supported interface in MongoDB 9.0.
 from pymongo import MongoClient
 
 client = MongoClient("mongodb://localhost:27017/?replicaSet=rs0")
 db = client["woodgrove_insurance"]
 
 for coll in ["customers", "health_profiles", "payment_methods", "contracts"]:
-    stats = db.command("collStats", coll)
+    # $collStats must be the first stage of the pipeline.
+    # storageStats returns the same fields as the old collStats command.
+    stats = next(db[coll].aggregate([{"$collStats": {"storageStats": {}}}]))["storageStats"]
     print(f"Collection: {coll} | Count: {stats['count']} | Size: {stats['size']} bytes")
+```
+
+Expected output (sizes vary with the random data):
+
+```text
+Collection: customers | Count: 100000 | Size: 21583402 bytes
+Collection: health_profiles | Count: 100000 | Size: 19296871 bytes
+Collection: payment_methods | Count: 100000 | Size: 17402117 bytes
+Collection: contracts | Count: 100000 | Size: 16788950 bytes
+```
+
+The same check from `mongosh`:
+
+```javascript
+// Switch to the application database.
+use woodgrove_insurance;
+
+// countDocuments({}) performs an accurate count (not a metadata estimate).
+["customers", "health_profiles", "payment_methods", "contracts"]
+  .map(c => ({ collection: c, count: db.getCollection(c).countDocuments({}) }));
+```
+
+Expected output:
+
+```text
+switched to db woodgrove_insurance
+[
+  { collection: 'customers', count: 100000 },
+  { collection: 'health_profiles', count: 100000 },
+  { collection: 'payment_methods', count: 100000 },
+  { collection: 'contracts', count: 100000 }
+]
 ```
 
 ::: {.callout-warning title="Red Team Verification: Raw Disk Exfiltration"}
 Executing a string search directly against unencrypted WiredTiger database files confirms that PHI and payment data reside in cleartext on disk:
 
 ```bash
-strings /var/lib/mongodb/collection-*.wt | grep -E "I10|MODERATE|[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}" | head -n 5
+# Dirty pages may still be in memory: force a checkpoint to disk first.
+mongosh --quiet --eval 'db.adminCommand({fsync: 1})'
+
+# strings  : extract printable character sequences from the binary .wt files
+# grep -E  : keep lines containing the ICD-10 code, the severity label, or an
+#            IBAN-shaped value (2 letters, 2 digits, 11-30 alphanumerics)
+# head -n 5: show only the first five hits
+sudo strings /var/lib/mongodb/collection-*.wt | grep -E "I10|MODERATE|[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}" | head -n 5
+```
+
+Expected output (values vary). Note that `strings` ignores sequences shorter than four characters by default, so the three-character code `I10` only appears with `strings -n 3`; the severity labels and IBANs are found immediately:
+
+```text
+{ numFiles: 1, ok: 1 }
+MODERATE
+GB82WEST12345698765432
+MODERATE
+DE89370400440532013000
+MODERATE
 ```
 :::

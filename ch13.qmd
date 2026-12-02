@@ -4,27 +4,82 @@
 
 Logging every database read introduces performance degradation and generates excessive log volumes. Production auditing should target four key security events:
 
-1. Authentication failures (`authCheck`).
-2. Schema changes and DDL operations (`createCollection`, `dropDatabase`).
-3. Administrative role mutations (`grantRoleToUser`, `createUser`).
-4. Read/Write operations on high-sensitivity collections (`health_profiles`, `payment_methods`).
+1. Authentication failures (`authenticate` events with a non-zero `result`) and authorization failures (`authCheck` events with `result: 13`, Unauthorized).
+2. Schema changes and DDL operations (`createCollection`, `dropCollection`, `dropDatabase`, `renameCollection`).
+3. User and role mutations (`createUser`, `dropUser`, `grantRolesToUser`, `revokeRolesFromUser`, `createRole`, ...).
+4. Read/Write operations on high-sensitivity collections (health profiles and payment methods, stored as `db_wg_9f4a.c_02_f3` and `db_wg_9f4a.c_03_b1` after @sec-ch09).
 
 `/etc/mongod.conf` (Targeted Audit Configuration):
 
 ```yaml
 auditLog:
+  # Write audit events to a local file (alternatives: syslog, console).
   destination: file
+  # One JSON document per line, easy to ship to a SIEM.
   format: JSON
   path: /var/log/mongodb/audit.json
+  # Message layout: "mongo" (default) or "OCSF" (Open Cybersecurity Schema
+  # Framework, natively understood by many SIEMs).
+  schema: mongo
+  # Only events matching this query are written. Note that "result" is a
+  # top-level field of every audit message, not a member of "param".
   filter: >
     {
       $or: [
-        { atype: "authCheck", "param.result": { $ne: 0 } },
-        { atype: { $in: ["createUser", "dropUser", "grantRoleToUser", "revokeRoleFromUser", "createCollection", "dropCollection"] } },
-        { atype: "readAuthzCheck", "param.ns": { $in: ["woodgrove_insurance.c_02_f3", "woodgrove_insurance.c_03_b1"] } }
+        { atype: "authenticate", result: { $ne: 0 } },
+        { atype: "authCheck", result: 13 },
+        { atype: { $in: [
+            "createUser", "dropUser", "updateUser",
+            "grantRolesToUser", "revokeRolesFromUser",
+            "createRole", "updateRole", "dropRole",
+            "grantPrivilegesToRole", "revokePrivilegesFromRole",
+            "createCollection", "dropCollection", "dropDatabase", "renameCollection"
+        ] } },
+        { atype: "authCheck",
+          "param.ns": { $in: ["db_wg_9f4a.c_02_f3", "db_wg_9f4a.c_03_b1"] },
+          "param.command": { $in: ["find", "aggregate", "getMore", "insert", "update", "delete"] } }
       ]
     }
+
+setParameter:
+  # By default only FAILED authorization checks produce authCheck events.
+  # Successful reads/writes on the sensitive namespaces (last clause of the
+  # filter) are logged only when this is true. It has a performance cost,
+  # which the namespace-restricted filter keeps small.
+  auditAuthorizationSuccess: true
 ```
+
+After restarting `mongod`, trigger an authorization failure as the KYC service, which has no privilege on the health collection:
+
+```bash
+# Attempt a forbidden read as svc-kyc-python.
+mongosh --quiet --host 127.0.0.1 --tls --tlsCAFile woodgrove-ca.crt \
+  --tlsCertificateKeyFile python-client.pem \
+  --authenticationMechanism MONGODB-X509 --authenticationDatabase '$external' \
+  --eval 'db.getSiblingDB("db_wg_9f4a").c_02_f3.findOne()'
+
+# Pretty-print the most recent audit event (requires jq).
+sudo tail -n 1 /var/log/mongodb/audit.json | jq '{atype, ts, remote, directRemote, users, param: {command: .param.command, ns: .param.ns}, result}'
+```
+
+Expected output:
+
+```text
+MongoServerError[Unauthorized]: not authorized on db_wg_9f4a to execute command { find: "c_02_f3", filter: {}, limit: 1, lsid: { id: UUID("...") }, $clusterTime: { ... }, $db: "db_wg_9f4a" }
+{
+  "atype": "authCheck",
+  "ts": { "$date": "2026-12-02T11:20:41.512+00:00" },
+  "remote": { "ip": "127.0.0.1", "port": 51822 },
+  "directRemote": { "ip": "127.0.0.1", "port": 51822 },
+  "users": [
+    { "user": "CN=svc-kyc-python,OU=KYC Microservice,O=Woodgrove Insurance,L=Miami,ST=FL,C=US", "db": "$external" }
+  ],
+  "param": { "command": "find", "ns": "db_wg_9f4a.c_02_f3" },
+  "result": 13
+}
+```
+
+`directRemote` is new in MongoDB 9.0: it records the actual TCP peer of the session even when a load balancer forwards a different client address through the PROXY protocol (`remote`). Forensics should rely on both fields.
 
 ## Log Protection and Immutability (WORM) {#sec-ch13-worm}
 

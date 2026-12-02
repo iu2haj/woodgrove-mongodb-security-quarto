@@ -32,64 +32,138 @@ Under GDPR Art. 17, personal data must be permanently erased upon customer reque
 `asymmetric_kyc.py`:
 
 ```python
+# Hybrid (envelope) encryption: a fresh AES-256-GCM key encrypts each record,
+# and RSA-OAEP-4096 encrypts ("wraps") that AES key. RSA alone cannot encrypt
+# large payloads efficiently; AES alone would require the front-end to hold a
+# secret key capable of decrypting everything.
+# Requirements: pip install cryptography pymongo
 import os
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pymongo import MongoClient
 
-# 1. Key Generation Setup (Public key for web tier, Private key for back-office)
+# 1. Key generation. In the lab both keys live in one process; in production
+#    the private key is generated inside the back-office HSM/KMS and only the
+#    public key (PEM) is deployed to the web tier.
 private_key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
 public_key = private_key.public_key()
 
-# 2. Encrypt Function (Executed by Web Portal using Public Key)
-def encrypt_identity_frontend(public_key, plaintext_bytes: bytes) -> dict:
-    session_key = AESGCM.generate_key(bit_length=256)
-    aesgcm = AESGCM(session_key)
-    nonce = os.urandom(12)
-    ciphertext = aesgcm.encrypt(nonce, plaintext_bytes, None)
+# OAEP padding with SHA-256 for both the mask generation function and the
+# label hash. PKCS#1 v1.5 padding must not be used (padding-oracle attacks).
+OAEP = padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
 
-    wrapped_session_key = public_key.encrypt(
-        session_key,
-        padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
-    )
+# 2. Encrypt function (web portal: public key only).
+def encrypt_identity_frontend(public_key, plaintext_bytes: bytes, record_id: str) -> dict:
+    session_key = AESGCM.generate_key(bit_length=256)   # New random key per record
+    aesgcm = AESGCM(session_key)
+    nonce = os.urandom(12)                               # 96-bit nonce, never reused with the same key
+    # The record id is passed as Associated Data: it is authenticated but not
+    # encrypted, so a ciphertext copied into another document fails to decrypt.
+    ciphertext = aesgcm.encrypt(nonce, plaintext_bytes, record_id.encode())
+
+    wrapped_session_key = public_key.encrypt(session_key, OAEP)
+    # Python bytes are stored by PyMongo as BSON BinData (subtype 0).
     return {
-        "wrapped_key": wrapped_session_key,
+        "wrapped_key": wrapped_session_key,   # 512 bytes for a 4096-bit RSA key
         "nonce": nonce,
-        "ciphertext": ciphertext
+        "ciphertext": ciphertext              # plaintext length + 16-byte GCM tag
     }
 
-# 3. Decrypt Function (Executed by Back-Office using Private Key)
-def decrypt_identity_backoffice(private_key, encrypted_payload: dict) -> bytes:
-    session_key = private_key.decrypt(
-        encrypted_payload["wrapped_key"],
-        padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
-    )
+# 3. Decrypt function (back-office: private key).
+def decrypt_identity_backoffice(private_key, encrypted_payload: dict, record_id: str) -> bytes:
+    session_key = private_key.decrypt(encrypted_payload["wrapped_key"], OAEP)
     aesgcm = AESGCM(session_key)
-    return aesgcm.decrypt(encrypted_payload["nonce"], encrypted_payload["ciphertext"], None)
+    # Raises cryptography.exceptions.InvalidTag if any byte (or the record id)
+    # was tampered with: GCM provides integrity as well as confidentiality.
+    return aesgcm.decrypt(encrypted_payload["nonce"], encrypted_payload["ciphertext"], record_id.encode())
 
-# 4. Storage Flow Execution
+# 4. Storage flow.
 if __name__ == "__main__":
+    record_id = "kyc-record-101"
     sensitive_data = b"CONFIDENTIAL_KYC_PASSPORT_998877"
-    payload = encrypt_identity_frontend(public_key, sensitive_data)
+    payload = encrypt_identity_frontend(public_key, sensitive_data, record_id)
 
+    # Lab: break-glass identity. In production the web tier uses an identity
+    # whose role grants only "insert" on woodgrove_insurance.asymmetric_kyc.
     client = MongoClient(
         "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
         tls=True,
-        tlsCertificateKeyFile="python-client.pem",
+        tlsCertificateKeyFile="dba-breakglass.pem",
         tlsCAFile="woodgrove-ca.crt"
     )
 
-    client.woodgrove_insurance.asymmetric_kyc.insert_one({
-        "_id": "kyc-record-101",
-        "encrypted_data": payload
-    })
+    client.woodgrove_insurance.asymmetric_kyc.replace_one(
+        {"_id": record_id}, {"_id": record_id, "encrypted_data": payload}, upsert=True
+    )
 
-    # Read & Decrypt verification
-    doc = client.woodgrove_insurance.asymmetric_kyc.find_one({"_id": "kyc-record-101"})
-    decrypted = decrypt_identity_backoffice(private_key, doc["encrypted_data"])
+    # Read & decrypt verification (back-office side).
+    doc = client.woodgrove_insurance.asymmetric_kyc.find_one({"_id": record_id})
+    print(f"[*] Stored sizes: wrapped_key={len(doc['encrypted_data']['wrapped_key'])} B, "
+          f"ciphertext={len(doc['encrypted_data']['ciphertext'])} B")
+    decrypted = decrypt_identity_backoffice(private_key, doc["encrypted_data"], record_id)
     print(f"[+] Decrypted Back-Office Record: {decrypted.decode('utf-8')}")
 ```
+
+Expected output:
+
+```text
+[*] Stored sizes: wrapped_key=512 B, ciphertext=48 B
+[+] Decrypted Back-Office Record: CONFIDENTIAL_KYC_PASSPORT_998877
+```
+
+## Python Lab: Crypto-Shredding a Customer {#sec-ch08-shred-lab}
+
+The same CSFLE key vault from @sec-ch06-lab supports crypto-shredding: give each customer a dedicated DEK, encrypt their data explicitly with it, and delete the key when they exercise their Right to Erasure.
+
+`crypto_shred.py`:
+
+```python
+from pymongo import MongoClient
+from pymongo.encryption import ClientEncryption, Algorithm
+from pymongo.errors import EncryptionError
+
+with open("master-key.bin", "rb") as f:
+    KMS_PROVIDERS = {"local": {"key": f.read()}}
+
+client = MongoClient(
+    "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
+    tls=True, tlsCertificateKeyFile="dba-breakglass.pem", tlsCAFile="woodgrove-ca.crt"
+)
+ce = ClientEncryption(KMS_PROVIDERS, "encryption.__keyVault", client, client.codec_options)
+
+# 1. One DEK per data subject, named after the customer id.
+customer_id = "cust-erasure-demo"
+key = ce.get_key_by_alt_name(f"dek-{customer_id}")
+dek_id = key["_id"] if key else ce.create_data_key("local", key_alt_names=[f"dek-{customer_id}"])
+
+# 2. Explicit encryption with that customer's key; the ciphertext embeds dek_id.
+ciphertext = ce.encrypt("Diagnosis: I10 (hypertension)",
+                        Algorithm.AEAD_AES_256_CBC_HMAC_SHA_512_Random, key_id=dek_id)
+print("[+] Before erasure:", ce.decrypt(ciphertext))
+
+# 3. Right to Erasure: delete the DEK. Copies of `ciphertext` in backups,
+#    oplog, or WORM snapshots remain, but can never be decrypted again.
+ce.delete_key(dek_id)
+
+# A new ClientEncryption ensures no previously cached key material is used.
+ce_fresh = ClientEncryption(KMS_PROVIDERS, "encryption.__keyVault", client, client.codec_options)
+try:
+    ce_fresh.decrypt(ciphertext)
+except EncryptionError as e:
+    print("[+] After erasure: decryption impossible ->", type(e).__name__)
+```
+
+Expected output:
+
+```text
+[+] Before erasure: Diagnosis: I10 (hypertension)
+[+] After erasure: decryption impossible -> EncryptionError
+```
+
+::: {.callout-warning title="Key Vault Backups"}
+Crypto-shredding only works if the deleted DEK cannot be restored from a backup of the `encryption.__keyVault` collection. Exclude the key vault from long-retention backups (or back it up separately with a retention period that matches the erasure SLA), and protect the CMK so that old key-vault copies cannot be unwrapped.
+:::
 
 ## Red Team vs. Blue Team: Compromised Web Portal {#sec-ch08-verify}
 
