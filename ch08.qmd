@@ -23,7 +23,9 @@ To protect sensitive onboarding data, Woodgrove Insurance implements asymmetric 
 
 ## Right to Erasure (GDPR Art. 17) and Crypto-Shredding {#sec-ch08-shredding}
 
-Under GDPR Art. 17, personal data must be permanently erased upon customer request. In systems using append-only or immutable Write Once Read Many (WORM) backup snapshots, modifying or deleting individual document records within historic compressed backups is technically infeasible.
+Under GDPR Art. 17(1), personal data must be erased "without undue delay" when a data subject withdraws consent, objects, or the data is no longer necessary. The obligation is not absolute. Art. 17(3)(b) exempts data that Woodgrove must retain to comply with a legal obligation, such as contract records required by insurance law or customer due-diligence files required by anti-money-laundering rules. A typical request from a former policyholder therefore produces a split outcome. The health questionnaire, BMI history and marketing preferences are erased immediately. The contract skeleton and the KYC file are retained, under restricted access, until their statutory retention period ends, and are erased then.
+
+This split drives the key design: each customer gets **separate DEKs for erasable and retained data**, so that one can be destroyed without touching the other. In systems using append-only or immutable Write Once Read Many (WORM) backup snapshots, modifying or deleting individual document records within historic compressed backups is technically infeasible.
 
 **Crypto-Shredding Mechanism:** Each customer's sensitive data is encrypted using a unique, dedicated Data Encryption Key (DEK). When a customer exercises their Right to Erasure, the organization destroys their specific DEK from the Key Vault. The encrypted data residing in database backups remains untouched but becomes mathematically impossible to decrypt, satisfying regulatory erasure requirements.
 

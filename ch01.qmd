@@ -9,11 +9,131 @@ Woodgrove Insurance is an enterprise financial institution managing Term Life an
 3. **Payment Instruments:** IBAN codes, SEPA direct debit mandates, credit card references.
 4. **Protected Health Information (PHI / GDPR Art. 9):** Medical questionnaires, ICD-10 diagnostic codes, smoker status, body mass index (BMI).
 
-Regulatory compliance requires mapping specific database controls to legal frameworks:
+These four categories do not carry equal risk, and the law does not treat them equally either. A leaked phone number is an incident. A leaked hypertension diagnosis, linked to a name and a pension balance, is a breach of special-category data. Under GDPR it can draw the highest tier of fines, it triggers notification duties measured in hours, and it does reputational damage that no insurer recovers from quickly. The rest of this chapter turns those obligations into concrete engineering requirements before the first line of configuration is written.
 
-- **GDPR Art. 9 (Special Categories of Data):** Mandates strict cryptographic isolation and explicit access controls for PHI.
-- **GDPR Art. 17 (Right to Erasure):** Requires verifiable data destruction. In immutable backup architectures, this is achieved via **Crypto-Shredding** (destroying the subject's unique Data Encryption Key).
-- **PCI-DSS & PSD2 / SEPA Regulations:** Demands network-level isolation, zero-plaintext storage of financial tokens, and strict auditability of write operations on payment instruments.
+## The Regulatory Perimeter {#sec-ch01-regulatory}
+
+Woodgrove's Chief Information Security Officer opens every architecture review with the same question: *"Which article makes us do this?"* Each control in this book must trace back to a specific legal or contractual requirement. A control with no requirement behind it is cost without justification, and a requirement with no control behind it is an audit finding waiting to happen. Three bodies of rules define Woodgrove's perimeter:
+
+| Framework | Legal Nature | Why It Applies to Woodgrove | Data in Scope |
+| :--- | :--- | :--- | :--- |
+| **GDPR** (Regulation (EU) 2016/679) | EU regulation, directly applicable in every Member State | Woodgrove processes personal data of EU residents as a **controller**. | All four collections. |
+| **PCI DSS v4.0.1** | Contractual standard imposed by the card brands through the acquiring bank | Woodgrove accepts card payments for premiums and stores card **references**. | Card tokens and any Primary Account Number (PAN) that reaches the database. |
+| **PSD2** (Directive (EU) 2015/2366) and the **SEPA Regulation** (Regulation (EU) No 260/2012) with the EPC SEPA Direct Debit Rulebooks | EU directive (transposed into national law), EU regulation, and binding scheme rules | Woodgrove is a **SEPA Direct Debit creditor** collecting monthly premiums and pension contributions, and pays out claims and pensions by SEPA Credit Transfer. | `payment_methods` (IBAN, BIC, mandate data), payout instructions. |
+
+::: {.callout-important title="A Common Scoping Mistake: IBANs Are Not PCI Data"}
+PCI DSS protects **payment card** account data: the PAN, cardholder name, expiry date, service code, and sensitive authentication data. An IBAN or a SEPA mandate is **not** cardholder data and does not bring a system into PCI scope. Woodgrove's IBANs are protected because GDPR, PSD2 and the SEPA rulebooks require it, and because an altered IBAN redirects real money. Woodgrove applies **PCI-grade controls** to `payment_methods` as an internal standard. Auditors should still see two separate scoping decisions: a narrow PCI Cardholder Data Environment (CDE) for card tokens, and a GDPR/PSD2 scope for bank data.
+:::
+
+### GDPR: The Articles That Shape the Architecture {#sec-ch01-gdpr}
+
+**Art. 4: Definitions that decide what counts.** Art. 4(1) defines *personal data* broadly: any information relating to an identified or identifiable natural person. A UUID that links a health profile to a customer is personal data. Art. 4(15) defines *data concerning health*, which covers BMI, smoker status and ICD-10 codes. Art. 4(5) defines *pseudonymisation*: data that can no longer be attributed to a person **without additional information kept separately**. Under this definition, a CSFLE-encrypted field whose key sits in an external KMS counts as pseudonymised. It does not count as anonymised, so it remains personal data.
+
+**Art. 5: The principles.** Three principles become database requirements:
+
+- **Art. 5(1)(c), data minimisation.** The call center has no need for income or full tax IDs. This drives the masked read-only view in @sec-ch05-views.
+- **Art. 5(1)(e), storage limitation.** Data must not be kept longer than necessary. This drives crypto-shredding of closed accounts (@sec-ch08-shredding).
+- **Art. 5(1)(f), integrity and confidentiality.** Data must be protected "against unauthorised or unlawful processing and against accidental loss, destruction or damage, using appropriate technical or organisational measures". This is the legal anchor for every encryption chapter.
+
+Art. 5(2) adds **accountability**: Woodgrove must be able to *demonstrate* compliance. Targeted audit logging (@sec-ch13) is how the database provides that evidence.
+
+**Art. 9: Special categories.** Art. 9(1) prohibits processing health data unless an Art. 9(2) exception applies. Life insurers typically rely on the policyholder's **explicit consent** (Art. 9(2)(a)), collected with the medical questionnaire, and on Art. 9(2)(f) when defending legal claims. Art. 9(4) lets Member States add further conditions for health data, and several have done so for insurers. Technically, health data must be isolated from data that does not need the same protection. That is why `health_profiles` is a separate collection with its own RBAC role (@sec-ch05) and its own encryption keys (@sec-ch07).
+
+**Art. 22: Automated underwriting.** When Woodgrove's pricing engine declines a policy or loads a premium based solely on BMI and smoker status, it is making an *automated decision with legal or similarly significant effects*. Art. 22(4) forbids basing such decisions on special-category data unless explicit consent (Art. 9(2)(a)) or substantial public interest (Art. 9(2)(g)) applies **and** suitable safeguards are in place. One such safeguard is the right to human intervention. The engineering consequence is that every underwriting read of encrypted BMI ranges (@sec-ch07) must be attributable to a service identity and logged, so that a contested decision can be reconstructed.
+
+**Art. 25: Data protection by design and by default.** Protection must be built in when the system is designed, not added later. Field-level encryption, least-privilege roles and obfuscated namespaces are the "by design" measures. Views that expose only masked fields are the "by default" measures.
+
+**Art. 32: Security of processing.** This is the article auditors quote most often. Art. 32(1) lists the measures the controller should implement "as appropriate":
+
+| Art. 32(1) | Requirement | Woodgrove Control | Chapter |
+| :--- | :--- | :--- | :--- |
+| (a) | Pseudonymisation and encryption of personal data | CSFLE, Queryable Encryption, hybrid RSA/AES, Encryption at Rest | @sec-ch03-ear, @sec-ch06, @sec-ch07, @sec-ch08 |
+| (b) | Ongoing confidentiality, integrity, availability and resilience | mTLS, X.509/OIDC authentication, RBAC, replica set | @sec-ch03, @sec-ch04, @sec-ch05 |
+| (c) | Ability to restore availability and access in a timely manner after an incident | Replica set, encrypted backups, key-vault backup policy | @sec-ch01-lab, @sec-ch08-shred-lab |
+| (d) | Regular testing, assessment and evaluation of effectiveness | Red Team vs. Blue Team labs, benchmark suite, full simulation | @sec-ch11, @sec-ch15 |
+
+**Arts. 33 and 34: The 72-hour clock.** A personal data breach must be notified to the supervisory authority "without undue delay and, where feasible, not later than 72 hours after having become aware of it" (Art. 33(1)). If the breach is likely to result in a *high risk* to individuals, the data subjects themselves must also be informed (Art. 34(1)). Art. 34(3)(a) makes the encryption investment pay off in law as well as in security. Communication to data subjects is **not required** if the controller had applied measures "that render the personal data unintelligible to any person who is not authorised to access it, such as encryption". This exemption applies only if the keys were not compromised together with the data. A stolen disk snapshot of CSFLE-encrypted documents, with the CMK still safe in the KMS, is a notifiable incident to the authority. It is not a letter to 100,000 policyholders. Art. 33(5) also requires Woodgrove to *document* every breach, which is one more reason the audit trail must be tamper-proof.
+
+**Art. 17: Right to erasure, and its limits.** A data subject can demand erasure "without undue delay" (Art. 17(1)). Art. 17(3)(b) exempts data that must be kept to comply with a legal obligation, such as insurance contract records or anti-money-laundering files with statutory retention periods. Woodgrove therefore erases selectively: it deletes the health questionnaire and marketing data, and it retains the contract skeleton until the retention period expires. Live collections are easy to clean. Immutable backups are not. **Crypto-shredding** (@sec-ch08-shredding) makes every backed-up copy of a subject's ciphertext permanently unreadable by destroying that subject's DEK. Supervisory authorities generally accept this approach when individual deletion from backups is technically infeasible, provided the backups are also put "beyond use" and expire on schedule. Woodgrove documents this reasoning in its records.
+
+**Art. 35: DPIA.** Processing health data *on a large scale* requires a Data Protection Impact Assessment (Art. 35(3)(b)). A database of 100,000 health profiles qualifies, and so does the DPO designation duty in Art. 37(1)(c). The threat model in @sec-ch02 and the measured overhead in @sec-ch11 are the technical annexes of that DPIA.
+
+**Art. 28 and Chapter V: Processors and transfers.** If the cluster runs on MongoDB Atlas or any other cloud, the provider is a processor bound by an Art. 28 contract. If any replica, backup or support access is located outside the EEA, Arts. 44–49 (international transfers) apply. Client-side encryption with EU-held keys is the strongest technical supplementary measure available. A processor that never holds the keys cannot disclose plaintext.
+
+**Art. 83: What failure costs.** Infringements of Art. 32 can draw fines of up to **€10 million or 2% of worldwide annual turnover** (Art. 83(4)). Infringements of the basic principles (Art. 5), the lawful basis for processing (Arts. 6 and 9) or data subjects' rights (Arts. 12–22) can draw up to **€20 million or 4%** (Art. 83(5)), whichever is higher.
+
+### PCI DSS v4.0.1: Protecting the Card Channel {#sec-ch01-pci}
+
+Woodgrove's web portal accepts card payments for one-off premium top-ups. The card itself is processed by a PCI-certified payment gateway, which returns a **token**. MongoDB stores only that token plus the masked PAN for display. This design keeps the database **out** of the Cardholder Data Environment. The scope stays reduced only while no full PAN ever reaches the database, and the following PCI DSS v4.0.1 requirements define both the target state and the controls Woodgrove mirrors for bank data. Since 31 March 2025, the requirements that v4.0 introduced as "future-dated" are mandatory.
+
+| Requirement | What It Demands | How This Book Implements It |
+| :--- | :--- | :--- |
+| **1.3 / 1.4** | Network security controls restrict traffic into and out of the CDE. | `bindIp` on private interfaces, mTLS-only listener (@sec-ch03). |
+| **3.2.1** | Keep account data storage to a minimum; define retention and secure deletion. | Tokens instead of PANs; crypto-shredding for expired data (@sec-ch08). |
+| **3.3.1** | Sensitive authentication data (CVV2, PIN, full track) is **never** stored after authorization, even encrypted. | The data model has no field for it; Pydantic models drop unknown fields by default (or reject them with `extra="forbid"`). |
+| **3.4.1** | PAN is masked when displayed (at most the BIN and the last four digits). | Same pattern as the masked view in @sec-ch05-views. |
+| **3.5.1** | PAN is rendered unreadable wherever it is stored (strong cryptography, truncation, index tokens or keyed hashes). | CSFLE deterministic or random encryption (@sec-ch06). |
+| **3.5.1.2** | **Disk- or partition-level encryption alone is no longer acceptable** for rendering PAN unreadable on non-removable media. | Encryption at Rest (@sec-ch03-ear) is necessary but not sufficient; field-level encryption is mandatory. |
+| **3.6 / 3.7** | Key-management procedures: secure generation, distribution and storage of keys, defined cryptoperiods, retirement, **split knowledge and dual control** for manual key operations. | CMK in KMIP/KMS, DEKs in the key vault, key-custodian role separate from DBAs (@sec-ch05, @sec-ch06). |
+| **4.2.1** | Strong cryptography for account data in transit over open, public networks. | TLS 1.3-only, certificate validation (@sec-ch03). |
+| **6.2.4** | Software engineering techniques prevent common attacks, including injection. | Pydantic validation against NoSQL injection (@sec-ch02-lab2). |
+| **7.2.1 / 7.2.2 / 7.2.5** | Least-privilege access for users **and for application and system accounts**. | Custom roles, revocation of `readWrite` (@sec-ch05-roles). |
+| **7.2.6** | All user access to query repositories of stored cardholder data is restricted; only administrators may query directly. | Applications use views and scoped roles; direct access only via break-glass identity (@sec-ch04-bootstrap). |
+| **8.3.1 / 8.4.2** | Strong authentication; **MFA for all non-console access into the CDE**. | OIDC with IdP-enforced MFA plus device certificate (@sec-ch04-oidc). |
+| **8.6.2** | Passwords for application and system accounts are not hard-coded in scripts or source code. | Passwordless X.509 service identities (@sec-ch04-x509). |
+| **10.2.1.x** | Audit logs capture all individual access to cardholder data, all administrative actions, invalid access attempts, and changes to authentication and privileges. | Targeted audit filter (@sec-ch13-filter). |
+| **10.3.2 / 10.3.3** | Audit logs are protected from modification and promptly backed up to a central, hard-to-alter server. | rsyslog over TLS to SIEM and WORM storage (@sec-ch13-worm). |
+| **10.4.1.1** | Audit log reviews are automated. | Real-time detection engine (@sec-ch14). |
+| **10.5.1** | Audit history retained for at least 12 months, with the most recent three months immediately available. | SIEM hot tier (90 days) plus WORM archive (12+ months). |
+| **11.4 / 11.5** | Regular penetration testing; intrusion and change detection. | Red Team labs and full simulation (@sec-ch15). |
+
+### PSD2 and SEPA: When an IBAN Becomes a Weapon {#sec-ch01-psd2-sepa}
+
+Woodgrove's revenue arrives through **SEPA Direct Debit (SDD)**: monthly premiums and voluntary pension contributions are pulled from policyholders' accounts under signed mandates. Its liabilities leave through **SEPA Credit Transfers**: claim settlements, annuities and pension lump sums. Both flows run on IBANs stored in `payment_methods`. In this domain the most damaging attack is not reading the data but **changing one field**.
+
+Consider the scenario that keeps Woodgrove's fraud team awake. An insider or a compromised microservice replaces the payout IBAN of a retiring policyholder the week before a €180,000 pension lump sum is released. No data leaves the building, so there is no breach of confidentiality. The money still goes to the wrong account, and the integrity breach is discovered only when the real beneficiary calls.
+
+The rules that govern this domain:
+
+- **PSD2 Art. 64 and Arts. 71–73: Consent and unauthorised transactions.** A payment transaction is authorised only if the payer has consented to it. For SDD, the payer's consent is the mandate. If a direct debit is collected without a valid mandate, the payer can claim a refund of the **unauthorised** transaction for up to **13 months** (Art. 71), and the payer's bank must refund it immediately (Art. 73). The bank then recovers the amount from Woodgrove as creditor. Mandate data that has been tampered with or cannot be proven is a direct financial liability.
+- **PSD2 Art. 76–77: The no-questions-asked refund.** Even for authorised SDD Core collections, the payer has an **unconditional refund right for 8 weeks** after the debit. Woodgrove cannot prevent this. It can only keep mandate and collection records accurate enough to distinguish refunds from fraud.
+- **PSD2 Art. 94: Data protection.** Payment service providers may access, process and retain personal data needed for their services only with the user's *explicit consent*. Woodgrove is not a PSP, but its banking partners pass these obligations down by contract, and the GDPR applies to the same data in any case.
+- **PSD2 Arts. 95–96: Operational and security risk; incident reporting.** PSPs must manage operational and security risks and report major incidents to their competent authority. Woodgrove's banks expect their creditors to notify them promptly of any compromise of payment data, so that suspicious collections or payouts can be stopped.
+- **PSD2 Art. 97 and Delegated Regulation (EU) 2018/389: Strong Customer Authentication.** SCA (two independent elements from *knowledge*, *possession* and *inherence*) is mandatory for PSPs when a payer accesses an account online or initiates an electronic payment. Woodgrove applies the same principle internally: changing a payout IBAN in the customer portal requires a step-up authentication, and operators who can edit IBANs in the back office authenticate with OIDC plus MFA plus a device certificate (@sec-ch04-oidc).
+- **SEPA Regulation (EU) No 260/2012: Mandates and IBAN-only.** Art. 5 and the Annex set the technical requirements for SDD and require that mandate data be passed in the payment messages. Art. 9 forbids Woodgrove from refusing a policyholder's IBAN because it belongs to another SEPA country ("IBAN discrimination"). In practice, IBAN validation must use the ISO 13616 check digits and must not use country allow-lists.
+- **EPC SDD Core Rulebook: Mandate obligations.** As creditor, Woodgrove must store each signed mandate, with its **Unique Mandate Reference** and its **SEPA Creditor Identifier**, for the life of the mandate and for the retention period required after cancellation. Woodgrove must also send **pre-notification** of each collection (14 calendar days in advance unless another period is agreed) and treat a mandate as expired after **36 months** without collections. These obligations make the mandate a long-lived, high-integrity record, which is why payment documents are encrypted *and* every change is streamed to the SOC.
+- **Instant Payments Regulation (EU) 2024/886: Verification of Payee.** Since 9 October 2025, euro-area PSPs must check, before executing a credit transfer, whether the payee name matches the IBAN, and must warn the payer when it does not. Woodgrove's banks now return a match, close-match or no-match result on every payout. Woodgrove feeds that result into rule **WG-DET-01** (@sec-ch14-rules): a recent IBAN change followed by a "no match" blocks the payout pending manual re-verification.
+
+::: {.callout-note title="Also on the Horizon: DORA"}
+Since 17 January 2025, the **Digital Operational Resilience Act** (Regulation (EU) 2022/2554) applies directly to insurance undertakings and institutions for occupational retirement provision. Its requirements map onto this book's controls:
+
+- ICT risk management, including protection and prevention measures such as encryption and access control (Arts. 5–15). These are covered in Chapters 3–8.
+- Detection of anomalous activity (Art. 10). This is covered in @sec-ch14.
+- Classification and reporting of major ICT-related incidents (Arts. 17–19).
+- Resilience testing (Arts. 24–27).
+- Management of ICT third-party risk (Arts. 28–30), which brings a managed database service such as MongoDB Atlas into scope.
+:::
+
+### Requirements Traceability Matrix {#sec-ch01-traceability}
+
+The matrix below is the contract between Woodgrove's compliance office and its engineering team. Every chapter that follows closes at least one row.
+
+| Requirement | Source | Database-Level Control | Verified In |
+| :--- | :--- | :--- | :--- |
+| Encrypt PHI and financial data so that DBAs and storage thieves see only ciphertext | GDPR Art. 5(1)(f), 9, 32(1)(a); PCI DSS 3.5.1, 3.5.1.2 | CSFLE, QE, Encryption at Rest | @sec-ch06-verify, @sec-ch07-lab, @sec-ch03-verify |
+| Avoid notifying data subjects after media theft | GDPR Art. 34(3)(a) | Client-side encryption with keys held outside the database | @sec-ch15-killchain |
+| Erase a subject's data, including in backups | GDPR Art. 17, 5(1)(e); PCI DSS 3.2.1 | Per-subject DEK and crypto-shredding | @sec-ch08-shred-lab |
+| Need-to-know access for people and services | GDPR Art. 25, 32(1)(b); PCI DSS 7.2.x | Custom roles, masked views | @sec-ch05-lab |
+| Strong, passwordless and multi-factor authentication | PCI DSS 8.3.1, 8.4.2, 8.6.2; PSD2 Art. 97 (principle) | X.509 for services, OIDC + MFA for humans | @sec-ch04-lab |
+| Protect data in transit | GDPR Art. 32; PCI DSS 4.2.1 | mTLS, TLS 1.3 only | @sec-ch03-pymongo |
+| Prove who accessed or changed what | GDPR Art. 5(2), 30, 33(5); PCI DSS 10.2–10.5 | Targeted audit log, WORM retention | @sec-ch13 |
+| Detect and react to tampering with IBANs and mandates | PSD2 Arts. 71–73, 96; SEPA Regulation Art. 5; Regulation (EU) 2024/886 | Change Streams, automated response, Verification of Payee correlation | @sec-ch14-lab |
+| Detect and contain bulk exfiltration within the 72-hour window | GDPR Art. 33; PCI DSS 10.4.1.1, 11.5 | Audit-log analytics, session revocation | @sec-ch14-lab |
+| Regularly test the effectiveness of controls | GDPR Art. 32(1)(d); PCI DSS 11.4 | Red Team vs. Blue Team simulation, benchmarks | @sec-ch15 |
+
+::: {.callout-warning title="Not Legal Advice"}
+The legal summaries in this book are written for engineers. They are a starting point for discussing requirements with your Data Protection Officer, your Qualified Security Assessor (QSA) and your legal counsel, and they do not replace those discussions. National transpositions of PSD2, Member State rules under GDPR Art. 9(4), and your acquiring bank's PCI program can all add obligations.
+:::
 
 ## Target Platform: MongoDB Enterprise Server 9.0 {#sec-ch01-platform}
 
@@ -54,10 +174,10 @@ To balance query performance with regulatory isolation, Woodgrove Insurance segr
 
 | Collection Name | Document Structural Strategy | Data Classification | Regulatory Framework |
 | :--- | :--- | :--- | :--- |
-| `customers` | Embedded identity documents, contact methods, and KYC status. | Confidential (PII) | GDPR Art. 6 |
-| `health_profiles` | Referenced by `customer_id`. Contains medical history, ICD-10 codes, BMI. | Strictly Confidential | GDPR Art. 9 |
-| `payment_methods` | Referenced by `customer_id`. Direct debit SEPA IBANs and payment tokens. | Confidential (Financial) | PCI-DSS / PSD2 |
-| `contracts` | Referenced by `customer_id`. Policy details, coverage limits, pension contribution allocations. | Confidential (Financial) | IDD / Local Regulations |
+| `customers` | Embedded identity documents, contact methods, and KYC status. | Confidential (PII) | GDPR Arts. 5, 6, 32; AML/KYC retention (Art. 17(3)(b)) |
+| `health_profiles` | Referenced by `customer_id`. Contains medical history, ICD-10 codes, BMI. | Strictly Confidential | GDPR Arts. 9, 22, 35 |
+| `payment_methods` | Referenced by `customer_id`. Direct debit SEPA IBANs, mandate references, and card tokens. | Confidential (Financial) | GDPR; PSD2 / SEPA Regulation / SDD Rulebook; PCI DSS (card tokens only) |
+| `contracts` | Referenced by `customer_id`. Policy details, coverage limits, pension contribution allocations. | Confidential (Financial) | IDD / national insurance law; GDPR Art. 17(3)(b) retention |
 
 ## Lab Setup: MongoDB Enterprise on VM (and Atlas Note) {#sec-ch01-lab}
 

@@ -2,7 +2,9 @@
 
 ## Filtering Strategy: Targeted Audit vs. Log Flooding {#sec-ch13-filter}
 
-Logging every database read introduces performance degradation and generates excessive log volumes. Production auditing should target four key security events:
+Two regulations define what the audit trail must prove. GDPR Art. 5(2) makes Woodgrove *accountable*: it must be able to demonstrate compliance, and Art. 33(5) requires every personal data breach to be documented with its facts, effects and remedial action. PCI DSS Requirement 10 is more prescriptive. Woodgrove applies it to the card-token CDE, and as an internal standard to bank data. It requires logs of all individual user access to account data (10.2.1.1), all actions by administrative accounts (10.2.1.2), invalid logical access attempts (10.2.1.4), and changes to identification, authentication and privileges (10.2.1.5). The logs must be protected from modification (10.3.2), retained for 12 months, and kept immediately available for the most recent three months (10.5.1).
+
+Logging every database read introduces performance degradation and generates excessive log volumes. Production auditing should therefore target the following events, which together satisfy the requirements above:
 
 1. Authentication failures (`authenticate` events with a non-zero `result`) and authorization failures (`authCheck` events with `result: 13`, Unauthorized).
 2. Schema changes and DDL operations (`createCollection`, `dropCollection`, `dropDatabase`, `renameCollection`).

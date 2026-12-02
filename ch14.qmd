@@ -2,11 +2,13 @@
 
 ## Detection Rules for Insurance Fraud and Exfiltration {#sec-ch14-rules}
 
-| Rule Identifier | Trigger Event Vector | Target Pattern | Severity Level | Response Action |
-| :--- | :--- | :--- | :---: | :--- |
-| **WG-DET-01** | Change Stream on Payment Methods | Direct update to SEPA IBAN field. | HIGH | Alert SOC + Trigger Re-verification. |
-| **WG-DET-02** | Audit Log Scraper | >50 reads/min on `c_02_f3` (Health Profiles). | CRITICAL | Revoke user session automatically. |
-| **WG-DET-03** | System Authentication Event | Off-hours access by administrative user. | MEDIUM | Require step-up MFA. |
+| Rule Identifier | Trigger Event Vector | Target Pattern | Severity Level | Response Action | Regulatory Driver |
+| :--- | :--- | :--- | :---: | :--- | :--- |
+| **WG-DET-01** | Change Stream on Payment Methods | Direct update to SEPA IBAN field. | HIGH | Alert SOC; hold pending payouts to the new IBAN until re-verified with the customer and the bank's Verification of Payee result. | PSD2 Arts. 71-73; SEPA Regulation Art. 5; Regulation (EU) 2024/886 |
+| **WG-DET-02** | Audit Log Scraper | >50 reads/min on `c_02_f3` (Health Profiles). | CRITICAL | Revoke user session automatically; open a breach record and start the 72-hour assessment. | GDPR Arts. 33, 34; PCI DSS 10.4.1.1 |
+| **WG-DET-03** | System Authentication Event | Off-hours access by administrative user. | MEDIUM | Require step-up MFA. | PCI DSS 8.4.2; GDPR Art. 32(1)(b) |
+
+Each rule has a deadline. WG-DET-01 matters because of the refund rules: once a fraudulent payout leaves Woodgrove, recovering it depends on the receiving bank's cooperation, and an unauthorised SDD collection can be reclaimed by the payer for 13 months. WG-DET-02 matters because of the GDPR clock: the 72 hours of Art. 33 start when Woodgrove becomes *aware* of a breach. A detector that fires in seconds gives the incident team almost the entire window to contain the breach, assess the risk and decide whether Art. 34 letters are required, instead of discovering the breach eleven days later.
 
 ## Detector Identity {#sec-ch14-identity}
 
