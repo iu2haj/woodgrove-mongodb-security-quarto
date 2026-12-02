@@ -10,7 +10,15 @@
 
 Each rule has a deadline. WG-DET-01 matters because of the refund rules: once a fraudulent payout leaves Woodgrove, recovering it depends on the receiving bank's cooperation, and an unauthorised SDD collection can be reclaimed by the payer for 13 months. WG-DET-02 matters because of the GDPR clock: the 72 hours of Art. 33 start when Woodgrove becomes *aware* of a breach. A detector that fires in seconds gives the incident team almost the entire window to contain the breach, assess the risk and decide whether Art. 34 letters are required, instead of discovering the breach eleven days later.
 
+::: {.callout-caution title="In the News: USD 37 Million Sent to the Wrong Account (Toyota Boshoku, 2019)"}
+In August 2019 a European subsidiary of Toyota Boshoku, a Toyota Group parts maker, was tricked by fraudulent payment instructions into transferring about 4 billion yen (roughly \$37 million) to an account controlled by criminals ([BleepingComputer](https://www.bleepingcomputer.com/news/security/over-37-million-lost-by-toyota-boshoku-subsidiary-in-bec-scam/)). That attack used email rather than database tampering, but the outcome is the one WG-DET-01 exists to prevent: legitimate money leaving for an account that changed without anyone noticing. Detecting the change of beneficiary data *before* the payment runs is far cheaper than trying to recover funds afterwards.
+:::
+
 ## Detector Identity {#sec-ch14-identity}
+
+> **Scope:** `mongosh` as the break-glass DBA, once, before the detector is deployed.
+>
+> **Gap addressed:** Stops the monitoring system from becoming the most privileged and most attractive account in the estate. The detector can watch payment changes but cannot read or change anything else.
 
 The detection engine must not reuse an application identity: `role_kyc_service` cannot even see payment data. Create a dedicated role that can only open a change stream on the payment collection, and grant it to the SOC detector's certificate (issued like the client certificates in @sec-ch03-pki, with `OU=SOC`):
 
@@ -42,6 +50,10 @@ switched to db admin
 ```
 
 ## Python Lab: Real-Time Detection Engine {#sec-ch14-lab}
+
+> **Scope:** A long-running daemon on a dedicated SOC host, under a supervisor such as systemd. It needs read access to the forwarded audit log.
+>
+> **Gap addressed:** Closes the gap between something being logged and someone noticing it. IBAN tampering and bulk reads are detected in seconds and contained automatically, instead of being found weeks later during an audit.
 
 `fraud_detector.py`:
 
@@ -153,6 +165,10 @@ Expected output, while a second terminal updates an IBAN and then runs a scrapin
 [!] WG-DET-02 CRITICAL ALERT: 51 reads/min on health profiles by CN=svc-underwriting,OU=Underwriting,O=Woodgrove Insurance,L=Miami,ST=FL,C=US
 [+] AUTOMATED RESPONSE: 1 role(s) revoked and sessions killed for 'CN=svc-underwriting,OU=Underwriting,O=Woodgrove Insurance,L=Miami,ST=FL,C=US'.
 ```
+
+> **Scope:** `mongosh` as a billing operator, run by the Blue Team to generate a test event.
+>
+> **Gap addressed:** Synthetic test that proves WG-DET-01 fires end to end, from database write to SOC alert.
 
 The IBAN update used to trigger WG-DET-01 from `mongosh`:
 

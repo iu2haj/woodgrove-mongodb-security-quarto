@@ -21,6 +21,10 @@ To protect sensitive onboarding data, Woodgrove Insurance implements asymmetric 
 +-----------------------------------------------------------------------------------+
 ```
 
+::: {.callout-caution title="In the News: British Airways and the Compromised Front End (2018)"}
+In 2018, attackers modified a script on British Airways' payment pages, an attack attributed to the Magecart group. The altered script copied the card details customers typed and sent them to an attacker-controlled server. Hundreds of thousands of payment cards were affected, and the UK ICO fined the airline £20 million ([The Register](https://www.theregister.com/2020/10/16/british_airways_ico_fine_20m/)). A compromised front end can always see data as users type it. The asymmetric design in this chapter makes sure it can see *nothing else*: the portal never holds a key that decrypts previously stored records.
+:::
+
 ## Right to Erasure (GDPR Art. 17) and Crypto-Shredding {#sec-ch08-shredding}
 
 Under GDPR Art. 17(1), personal data must be erased "without undue delay" when a data subject withdraws consent, objects, or the data is no longer necessary. The obligation is not absolute. Art. 17(3)(b) exempts data that Woodgrove must retain to comply with a legal obligation, such as contract records required by insurance law or customer due-diligence files required by anti-money-laundering rules. A typical request from a former policyholder therefore produces a split outcome. The health questionnaire, BMI history and marketing preferences are erased immediately. The contract skeleton and the KYC file are retained, under restricted access, until their statutory retention period ends, and are erased then.
@@ -29,7 +33,15 @@ This split drives the key design: each customer gets **separate DEKs for erasabl
 
 **Crypto-Shredding Mechanism:** Each customer's sensitive data is encrypted using a unique, dedicated Data Encryption Key (DEK). When a customer exercises their Right to Erasure, the organization destroys their specific DEK from the Key Vault. The encrypted data residing in database backups remains untouched but becomes mathematically impossible to decrypt, satisfying regulatory erasure requirements.
 
+::: {.callout-caution title="In the News: The €14.5 Million “Data Cemetery” (Deutsche Wohnen, 2019)"}
+In 2019 the Berlin data protection authority fined the property company Deutsche Wohnen SE about €14.5 million. Inspectors found that its tenant-data archive system **offered no way to delete data that was no longer needed**, even after the regulator had raised the issue in 2017 ([IAPP](https://iapp.org/news/a/berlin-dpa-hands-property-firm-14-5m-euro-gdpr-fine)). It was an early warning that an architecture which cannot erase is itself a GDPR violation, whether or not a breach ever happens. Crypto-shredding is how an immutable backup system gains the ability to erase.
+:::
+
 ## Python Lab: Hybrid Encryption with `cryptography` and PyMongo {#sec-ch08-lab}
+
+> **Scope:** Encryption runs in the public web portal (public key only). Decryption runs in the back-office underwriting service (private key in an HSM).
+>
+> **Gap addressed:** Limits the damage from compromising the internet-facing tier. The portal can create identity records but cannot read any of them back, so a remote code execution on the web server does not expose historical data.
 
 `asymmetric_kyc.py`:
 
@@ -117,6 +129,10 @@ Expected output:
 ## Python Lab: Crypto-Shredding a Customer {#sec-ch08-shred-lab}
 
 The same CSFLE key vault from @sec-ch06-lab supports crypto-shredding: give each customer a dedicated DEK, encrypt their data explicitly with it, and delete the key when they exercise their Right to Erasure.
+
+> **Scope:** Privacy-operations tooling, run by the key custodian when a data subject's erasure request is approved.
+>
+> **Gap addressed:** Erases data that cannot be physically deleted, such as backups, WORM archives and oplog history, by destroying the only key that can decrypt it.
 
 `crypto_shred.py`:
 

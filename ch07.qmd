@@ -11,6 +11,10 @@ QE requires a replica set or sharded cluster and maintains two internal metadata
 
 Every encrypted document also gains a `__safeContent__` array of opaque tags that the server matches against query tokens. Applications must never modify this field.
 
+::: {.callout-caution title="In the News: Medibank, When Health Claims Go Public (2022)"}
+In October 2022, criminals breached Medibank, Australia's largest health insurer, and stole data on 9.7 million current and former customers. When Medibank refused to pay the ransom, the group began publishing records on the dark web, sorted into "naughty" and "nice" lists. The leaks included names, birth dates, passport numbers and **medical claims information**, including files linked to abortions and alcohol-related treatment ([Al Jazeera](https://www.aljazeera.com/economy/2022/11/9/cyber-extortionist-leaks-australians-medical-records-online)). Woodgrove's underwriting data (BMI, diagnoses, income) carries the same kind of harm. Queryable Encryption lets the business keep querying those fields while ensuring that a stolen copy of the database contains only ciphertext.
+:::
+
 ## Designing QE Fields for Woodgrove Insurance {#sec-ch07-design}
 
 For Woodgrove Insurance, we configure Queryable Encryption for three sensitive data attributes:
@@ -22,6 +26,10 @@ For Woodgrove Insurance, we configure Queryable Encryption for three sensitive d
 ## Python Lab: Encrypted Range Queries on Income and BMI {#sec-ch07-lab}
 
 Prerequisites are the same as @sec-ch06-lab: `pymongo[encryption]`, the Automatic Encryption Shared Library 9.0+, and the `master-key.bin` local CMK created there.
+
+> **Scope:** Collection set-up runs once, as the key custodian. Queries run inside the underwriting and pension-eligibility services.
+>
+> **Gap addressed:** Removes the trade-off that previously forced Woodgrove to keep BMI and income in plaintext so they could be range-queried. Underwriting can now filter on encrypted values without the server ever seeing them.
 
 `qe_woodgrove.py`:
 
@@ -147,6 +155,10 @@ Expected output (first run):
 [+] Pension band 50k-200k: ['hp-02', 'hp-03']
 [+] Equality match: {'_id': 'hp-02'}
 ```
+
+> **Scope:** `mongosh` without encryption options, simulating a DBA or an attacker with read access.
+>
+> **Gap addressed:** Confirms that range-searchable fields are still stored as ciphertext, and shows the metadata that makes the searches possible.
 
 Inspect what the server actually stores, from a `mongosh` session without encryption options:
 

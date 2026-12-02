@@ -38,6 +38,10 @@
 | **Audit Logging** | Targeted JSON logging active (`auditAuthorizationSuccess` for sensitive namespaces); remote WORM syslog shipping enabled. | GDPR Arts. 5(2), 33(5); PCI DSS 10.2-10.5 | Trigger test audit log event | [ ] PASSED |
 | **Threat Detection** | Change Stream and Audit monitoring daemons active with SOC webhook. | GDPR Art. 33; PCI DSS 10.4.1.1, 11.5; PSD2 Arts. 71-73, 96 | Synthetic attack simulation | [ ] PASSED |
 
+> **Scope:** `mongosh` as the break-glass DBA, before every production release and quarterly for the compliance file.
+>
+> **Gap addressed:** Turns the checklist into evidence. Each row is verified against the running server's real configuration rather than against documentation that may be out of date.
+
 Most of the server-side rows can be verified in one `mongosh` session (authenticated as the break-glass DBA):
 
 ```javascript

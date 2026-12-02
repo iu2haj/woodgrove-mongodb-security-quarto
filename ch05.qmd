@@ -11,7 +11,18 @@ Granting default roles like `readWrite` violates the Principle of Least Privileg
 | `role_billing_sepa` | Read Only | No Access | Read / Write | Read Only |
 | `role_callcenter_ro` | Read Only (View) | No Access | No Access | No Access |
 
+::: {.callout-caution title="In the News: The Cost of Too Many Permissions"}
+- **Capital One (2019).** An attacker exploited a misconfigured web application firewall to obtain the credentials of the cloud role assigned to it. KrebsOnSecurity reported that the role had far more permissions than a firewall needs: it could list and read files in any of the bank's storage buckets. Data on roughly 100 million people was taken ([KrebsOnSecurity](https://krebsonsecurity.com/2019/08/what-we-can-learn-from-the-capital-one-hack/)).
+- **Desjardins (2019).** Canada's privacy commissioner found that a malicious employee of the financial cooperative copied personal information of close to 9.7 million people from a shared drive between 2017 and 2019, **including data he would not normally have had access rights to** ([Office of the Privacy Commissioner of Canada](https://www.priv.gc.ca/en/opc-actions-and-decisions/investigations/investigations-into-businesses/2020/pipeda-2020-005/)).
+
+One was an external attacker and the other an insider, but in both cases an identity could reach far more data than its job required. Granular roles shrink the blast radius of any single compromised identity.
+:::
+
 ## Creating Custom Roles in MongoDB Enterprise {#sec-ch05-roles}
+
+> **Scope:** `mongosh` authenticated as the break-glass DBA (later: an identity-governance pipeline), whenever a service's responsibilities change.
+>
+> **Gap addressed:** Removes over-privilege. The KYC service drops from `readWrite` on the whole database to exactly the three actions it needs, so a compromised service can no longer delete data or reach health and payment records.
 
 Execute granular role definition via `mongosh`, authenticated as the break-glass DBA from @sec-ch04-bootstrap:
 
@@ -67,6 +78,10 @@ switched to db admin
 ```
 
 ## Field-Level Restriction: Read-Only Views {#sec-ch05-views}
+
+> **Scope:** `mongosh` authenticated as the break-glass DBA, once per view. Call center tools then query only the view.
+>
+> **Gap addressed:** Applies data minimisation for roles that need to see some customer data: operators can identify a caller without ever receiving income or the full tax ID.
 
 To prevent call center operators from viewing sensitive PII (such as full tax IDs or income), we construct an aggregation view that masks sensitive attributes:
 
@@ -141,6 +156,10 @@ Custom roles and database aggregation views created via `mongosh` are fully port
 :::
 
 ## Verification Lab: Red Team vs. Blue Team {#sec-ch05-lab}
+
+> **Scope:** CI pipeline or Blue Team workstation, using the KYC service certificate, after every RBAC change.
+>
+> **Gap addressed:** Tests the RBAC boundaries from the attacker's point of view: what a compromised KYC service can and cannot do.
 
 `verify_rbac_isolation.py`:
 

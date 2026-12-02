@@ -18,6 +18,10 @@ Performance evaluations were conducted on a dataset of 100,000 documents using a
 
 ## Python Lab: Load Testing Suite {#sec-ch11-lab}
 
+> **Scope:** Dedicated load-generator host on the same network as the database, run once per security profile during capacity planning.
+>
+> **Gap addressed:** Turns "encryption is slow" from opinion into measured data, so that security controls are sized and budgeted rather than switched off under performance pressure.
+
 `benchmark_security.py`:
 
 ```python

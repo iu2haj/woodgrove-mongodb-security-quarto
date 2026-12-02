@@ -32,6 +32,10 @@ In cloud environments, threat actors exploit exposed management interfaces, over
 
 ## Red Team Lab 1: Reconnaissance and Exfiltration {#sec-ch02-lab1}
 
+> **Scope:** Attacker's foothold: any machine on the same network segment, with Python and PyMongo installed. No credentials needed.
+>
+> **Gap exposed:** Demonstrates the missing network restriction and authentication. An open `bindIp` plus disabled authorization turns one compromised host into full database access.
+
 `redteam_exfil.py`:
 
 ```python
@@ -73,7 +77,18 @@ Expected output (abridged; values vary):
 [!] Exfiltrated sample from woodgrove_insurance.contracts: {'_id': 'f3e1...', 'customer_id': '0b6f0c1e-...', 'policy_type': 'PENSION', 'coverage_amount': 412093.11, 'monthly_premium': 233.9}
 ```
 
+::: {.callout-caution title="In the News: When Open Databases Meet Automated Attackers"}
+- **The 2017 MongoDB ransom wave.** Between December 2016 and January 2017, attackers scanned the internet for MongoDB servers that accepted connections without authentication, copied the data, deleted it, and left a ransom note demanding Bitcoin. KrebsOnSecurity reported that at least 29,000 databases had been erased, and that victims who paid rarely got their data back ([KrebsOnSecurity, January 2017](https://krebsonsecurity.com/2017/01/extortionists-wipe-thousands-of-databases-victims-who-pay-up-get-stiffed/)).
+- **Verifications.io (2019).** An email-validation company left a 150 GB MongoDB instance online without authentication. Researchers found more than 800 million records, some including dates of birth, phone numbers and mortgage details, and the company took itself offline ([SecurityWeek](https://www.securityweek.com/unprotected-mongodb-instance-exposes-800-million-emails/)).
+
+Both incidents need nothing more sophisticated than `redteam_exfil.py`. The countermeasures (network binding, mandatory TLS and authentication) start in @sec-ch03.
+:::
+
 ## Red Team Lab 2: NoSQL Injection on KYC Lookup {#sec-ch02-lab2}
+
+> **Scope:** Back-end KYC API (Python), executed on every customer lookup request.
+>
+> **Gap exposed:** Shows how passing request JSON straight into a filter lets the caller inject query operators and read every customer record.
 
 Vulnerable back-end endpoint implementation:
 
@@ -87,6 +102,10 @@ def kyc_lookup_vulnerable(user_input_tax_id):
     query = {"tax_id": user_input_tax_id}
     return db.customers.find(query)
 ```
+
+> **Scope:** `mongosh` on the lab VM, run by the Red Team to show what the vulnerable endpoint effectively sends to the server.
+>
+> **Gap exposed:** Makes the injection visible: one operator turns a single-record lookup into a full-collection match.
 
 The injection from `mongosh`, showing what the server receives:
 
@@ -109,6 +128,10 @@ switched to db woodgrove_insurance
 ```
 
 **Blue Team Remediation (Pydantic v2 Defense):**
+
+> **Scope:** Same KYC API process, placed in front of every handler that builds a MongoDB filter from user input.
+>
+> **Gap addressed:** Closes NoSQL injection at the application boundary, before the query reaches the driver. Type enforcement rejects objects, and an allow-list regex rejects malformed strings.
 
 ```python
 from pydantic import BaseModel, Field, field_validator
@@ -151,6 +174,10 @@ Expected output:
 tax_id='512-38-0921'
 [+] Injection blocked: string_type
 ```
+
+::: {.callout-caution title="In the News: NoSQL Injection in Rocket.Chat (CVE-2021-22911)"}
+In 2021, SonarSource researchers disclosed two NoSQL injection flaws in the Rocket.Chat team-messaging platform, which uses MongoDB. The root cause was the one shown above: request parameters were passed into MongoDB queries without type checks. One flaw let an unauthenticated attacker leak a user's password-reset token through a blind injection. Chained together, the flaws allowed takeover of an administrator account and, through an admin webhook feature, command execution on the server. NVD rates it CVSS 9.8 (Critical). The fix was the same as this chapter's remediation: strict type checks and tighter input restrictions ([SonarSource](https://www.sonarsource.com/blog/nosql-injections-in-rocket-chat/), [NVD](https://nvd.nist.gov/vuln/detail/cve-2021-22911)).
+:::
 
 ## Mitigation Roadmap {#sec-ch02-roadmap}
 

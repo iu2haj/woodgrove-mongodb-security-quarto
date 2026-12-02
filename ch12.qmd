@@ -2,6 +2,10 @@
 
 ## Key Caching (DEK) and Connection Pooling in PyMongo {#sec-ch12-pool}
 
+> **Scope:** Connection factory of every production service. MongoClient is created once per process and reused.
+>
+> **Gap addressed:** Prevents the most common reason teams disable encryption, which is latency. Pooling removes repeated TLS and X.509 handshakes, and DEK caching removes repeated KMS calls, with a bounded cache lifetime so revoked keys stop working quickly.
+
 To minimize cryptographic latency overhead, configure connection pooling and DEK cache expiration explicitly within application drivers:
 
 ```python
@@ -51,6 +55,10 @@ For fields using Queryable Encryption range indexes, calibrate precision and bou
 
 Every insert or update of an encrypted field adds entries to the `.ecoc` collection. Periodically run compaction to merge them into the `.esc` collection and reclaim space. The command needs **compaction tokens** derived from the DEKs, so it must be sent through a QE-enabled client; the driver adds the tokens automatically. A plain `mongosh` session without encryption options is rejected.
 
+> **Scope:** Scheduled maintenance job (for example, nightly), as the key custodian.
+>
+> **Gap addressed:** Keeps Queryable Encryption metadata from growing without bound, which would otherwise degrade performance and tempt operators to drop encryption on busy fields.
+
 `qe_compact.py`:
 
 ```python
@@ -99,6 +107,10 @@ Expected output (counts depend on how many writes occurred since the last compac
 | `bmi` | Underwriting Risk Tiers | Queryable Encryption (QE) | Encrypted Range Index |
 | `identity_blob` | Front-End Write Only | Asymmetric Hybrid RSA-4096 | No Index (Blob Payload) |
 | `email` | Call Center Display | Read-Only Masked View | Index on Base Collection |
+
+> **Scope:** `mongosh` as the break-glass DBA, once, during a schema deployment.
+>
+> **Gap addressed:** Makes encrypted equality lookups fast, so that encryption does not create a slow-query denial-of-service risk on the KYC portal.
 
 The single-field index on the deterministically encrypted `tax_id` is created like any other index, because the server only ever sees ciphertext:
 

@@ -12,6 +12,7 @@
 - **Encryption at Rest (WiredTiger / KMIP / BYOK):** @sec-ch03-ear, @sec-ch03-verify, @sec-ch15
 - **GDPR (Arts. 4, 5, 9, 17, 22, 25, 32-35, 83):** @sec-ch01-gdpr, @sec-ch01-traceability, @sec-ch02-stride, @sec-ch13-filter
 - **GDPR Art. 9 (Health Data):** @sec-ch01-gdpr, @sec-ch01-modeling, @sec-ch05-matrix, @sec-ch06-arch, @sec-ch13-filter, @sec-ch14-rules
+- **Incident Case Studies (In the News):** @sec-ch02-lab1, @sec-ch02-lab2, @sec-ch03-transit, @sec-ch03-ear, @sec-ch04-scram, @sec-ch05-matrix, @sec-ch06-arch, @sec-ch07-arch, @sec-ch08-sep, @sec-ch08-shredding, @sec-ch09-obscurity, @sec-ch13-filter, @sec-ch14-rules
 - **KYC (Know Your Customer):** @sec-ch01-modeling, @sec-ch02-lab2, @sec-ch05-matrix
 - **MongoDB Atlas (Cloud Equivalents):** @sec-ch01-lab, @sec-ch02-actors, @sec-ch03-ear, @sec-ch04-ldap, @sec-ch05-views, @sec-ch06-verify, @sec-ch07-leakage, @sec-ch09-mapper, @sec-ch12-matrix, @sec-ch13-worm
 - **mTLS & OpenSSL PKI:** @sec-ch03, @sec-ch15-killchain

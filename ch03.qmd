@@ -6,6 +6,10 @@ Unencrypted database traffic allows local attackers or compromised container sid
 
 **Red Team Verification (Traffic Sniffing):**
 
+> **Scope:** Database host (or any host on the same network segment) with packet-capture privileges, run while legitimate traffic is flowing.
+>
+> **Gap exposed:** Demonstrates that plaintext wire traffic exposes PII to anyone who can sniff the network, such as a compromised sidecar, a mirrored switch port or a hypervisor.
+
 ```bash
 # -i lo      : capture on the loopback interface (client and server share the VM)
 # port 27017 : only MongoDB wire-protocol traffic
@@ -30,7 +34,15 @@ listening on lo, link-type EN10MB (Ethernet), snapshot length 262144 bytes
 
 Mutual TLS (mTLS) enforces cryptographically signed identities for both server and client connections, preventing Man-in-the-Middle (MitM) attacks and unauthorized host connections.
 
+::: {.callout-caution title="In the News: Equifax and the Expired Certificate (2017)"}
+During the 2017 Equifax breach, attackers ran about 9,000 queries against 51 databases over 76 days. The U.S. House Oversight Committee found that the device meant to inspect encrypted traffic had been inactive for **19 months** because its TLS certificate had expired. When Equifax renewed the certificate on 29 July 2017, it immediately noticed the suspicious traffic ([House Oversight Committee report, PDF](https://oversight.house.gov/wp-content/uploads/2018/12/Equifax-Report.pdf); [The SSL Store summary](https://www.thesslstore.com/blog/the-equifax-data-breach-went-undetected-for-76-days-because-of-an-expired-certificate/)). The lesson for this chapter is that a PKI is an operational system. Certificate expiry dates (the `-days` values below) must be inventoried and monitored, or the control silently stops working.
+:::
+
 ## Building an Internal PKI with OpenSSL {#sec-ch03-pki}
+
+> **Scope:** Offline PKI workstation operated by the security team, once per certificate lifecycle. Only the server PEM and the CA certificate are copied to the database host.
+>
+> **Gap addressed:** Creates the cryptographic identities that make mutual TLS possible. Without them the server cannot prove who it is, and clients cannot be distinguished from attackers.
 
 Generate a dedicated Certificate Authority (CA) and certificates with strict permissions:
 
@@ -132,6 +144,10 @@ MongoDB Enterprise provides native Encryption at Rest for the WiredTiger engine 
 | **Local Keyfile** | File on disk (permission `600`, owned by the `mongod` service account). | Lab / Development only. | Re-sync each member with a new keyfile (initial sync into an empty `dbPath`). |
 | **KMIP** | External KMIP-compliant key manager or HSM (e.g., HashiCorp Vault Enterprise, Thales CipherTrust). | Enterprise Production. | Master key rotation by restarting each member with `--kmipRotateMasterKey` (rolling, one member at a time). |
 
+> **Scope:** Database host, as `root`, before Encryption at Rest is enabled. In production this step is replaced by a KMIP key server.
+>
+> **Gap addressed:** Provides the master key for WiredTiger encryption, so that data files, journal and snapshots become unreadable away from the running server.
+
 Create the local keyfile used in the lab:
 
 ```bash
@@ -149,6 +165,10 @@ Expected output:
 ```text
 -rw------- 1 mongod mongod 45 Dec  2 10:51 /etc/ssl/mongodb-keyfile
 ```
+
+> **Scope:** Database host, `/etc/mongod.conf`, applied by a service restart during a maintenance window.
+>
+> **Gap addressed:** Closes three gaps from @sec-ch02 at once: network exposure (`bindIp`), plaintext transit and anonymous clients (`requireTLS` with mandatory client certificates), and plaintext storage (`enableEncryption`).
 
 `/etc/mongod.conf` (Hardened Network & Encryption at Rest):
 
@@ -193,6 +213,10 @@ replication:
 ```
 
 ::: {.callout-important title="Enabling Encryption on an Existing Data Directory"}
+> **Scope:** Database host, as `root`, during a planned outage. This is a one-time migration.
+>
+> **Gap addressed:** Removes the plaintext copy of the data that Encryption at Rest cannot retroactively protect, so that no unencrypted `.wt` file survives the hardening.
+
 Encryption at Rest cannot be switched on in place: `mongod` will not start with `enableEncryption: true` on data files that were written unencrypted. For the single-node lab, dump the data, start the hardened configuration on an empty `dbPath`, and restore:
 
 ```bash
@@ -235,7 +259,15 @@ In a multi-member replica set, perform a rolling initial sync of each member int
 Atlas enforces Encryption at Rest by default for all clusters using cloud provider storage encryption. For enhanced compliance, Atlas supports Customer-Managed Keys (BYOK) integrated with AWS KMS, Azure Key Vault, or GCP KMS on M10+ instances.
 :::
 
+::: {.callout-caution title="In the News: Lost Drives, Lost Members (Centene, 2016)"}
+In January 2016 the U.S. health insurer Centene announced that it could not locate **six unencrypted hard drives** containing personal and health information of about 950,000 members ([GovInfoSecurity](https://www.govinfosecurity.com/hard-drives-lost-affecting-nearly-1-million-a-8829)). No attacker skill was involved, only media that left its expected location. Encryption at Rest exists for exactly this event. With `enableEncryption: true`, a lost disk, decommissioned array or copied snapshot contains only ciphertext. Under GDPR Art. 34(3)(a), that can be the difference between a regulator notification and a letter to every member.
+:::
+
 ## Secure Python Connection with mTLS {#sec-ch03-pymongo}
+
+> **Scope:** Application host of the KYC microservice, run by the deployment pipeline as a smoke test after every certificate or configuration change.
+>
+> **Gap addressed:** Verifies the control instead of assuming it works: a client without a certificate must be refused, and the server must report encryption as active.
 
 `test_mtls_connection.py`:
 
@@ -294,6 +326,10 @@ Expected output:
 ```
 
 ## Blue Team Verification and Layer Limits {#sec-ch03-verify}
+
+> **Scope:** Database host, run by the Blue Team after the hardened configuration is live.
+>
+> **Gap addressed:** Re-runs the original attacks to prove the gaps are closed: sniffed bytes are opaque, carved files contain no plaintext, and TLS 1.2 is refused.
 
 Re-run the Red Team checks against the hardened instance:
 

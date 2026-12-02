@@ -183,6 +183,10 @@ To balance query performance with regulatory isolation, Woodgrove Insurance segr
 
 To inspect raw storage primitives before hardening, we initialize a baseline instance with security features disabled.
 
+> **Scope:** Lab VM only, on the database host, edited as `root` before `mongod` is started for the first time. Never use this file outside an isolated lab network.
+>
+> **Gap exposed:** All of them, on purpose. No network restriction, no authentication, no TLS and no encryption: this is the configuration behind the exposed-database incidents in @sec-ch02. It gives every later chapter a measurable before and after.
+
 `/etc/mongod.conf` (Zero-Security Baseline):
 
 ```yaml
@@ -214,6 +218,10 @@ replication:
   replSetName: "rs0"
 ```
 
+> **Scope:** Database host, as a sudo-capable operator, once, immediately after the baseline configuration has been written.
+>
+> **Gap addressed:** Change Streams (@sec-ch14) and Queryable Encryption (@sec-ch07) need a replica set. Without one, two of the book's defenses cannot be deployed at all.
+
 Restart the service so the configuration takes effect, then initialize the single-node replica set:
 
 ```bash
@@ -243,6 +251,10 @@ In managed MongoDB Atlas deployments, single-node clusters are not available for
 ## Python Modeling: Pydantic v2 + PyMongo {#sec-ch01-python}
 
 Pydantic v2 ensures strict type coercion and input validation at the application boundary, neutralizing NoSQL injection patterns before queries touch the PyMongo driver. `populate_by_name=True` enables seamless mapping between Python domain models and obfuscated database fields.
+
+> **Scope:** Application code shared by every Woodgrove Python service: imported at the API boundary, before any data reaches PyMongo.
+>
+> **Gap addressed:** Untyped dictionaries from HTTP requests are the root cause of NoSQL injection. Typed models reject operators such as `{"$ne": ""}` and define the field names that @sec-ch10 later obfuscates.
 
 `models.py`:
 
@@ -301,6 +313,10 @@ class ContractDoc(MongoBaseModel):
     coverage_amount: float
     monthly_premium: float
 ```
+
+> **Scope:** Lab workstation or database host, run once by the lab operator against the unsecured baseline.
+>
+> **Gap exposed:** Fills the unprotected database with 100,000 realistic profiles, so that the attacks in the next chapters exfiltrate data at real-world scale and the benchmarks in @sec-ch11 measure real costs.
 
 `seed_database.py`:
 
@@ -389,6 +405,10 @@ Database seeding completed.
 
 ## Baseline Verification {#sec-ch01-baseline}
 
+> **Scope:** Any host that can reach port 27017, run by the lab operator right after seeding.
+>
+> **Gap exposed:** Establishes the baseline. The script needs **no credentials**, which already shows that anyone on the network can enumerate the data.
+
 Verify document allocation across collections using `baseline_check.py`:
 
 ```python
@@ -416,6 +436,10 @@ Collection: payment_methods | Count: 100000 | Size: 17402117 bytes
 Collection: contracts | Count: 100000 | Size: 16788950 bytes
 ```
 
+> **Scope:** Interactive `mongosh` session from any host that can reach the server.
+>
+> **Gap exposed:** Same as above, from the tool that an insider or attacker would actually use.
+
 The same check from `mongosh`:
 
 ```javascript
@@ -440,6 +464,10 @@ switched to db woodgrove_insurance
 ```
 
 ::: {.callout-warning title="Red Team Verification: Raw Disk Exfiltration"}
+> **Scope:** Database host, as `root`, which simulates an insider with shell access or a thief holding a disk image or snapshot.
+>
+> **Gap exposed:** Shows that without Encryption at Rest the `.wt` files are a readable copy of the database. File-system permissions are the only barrier, and they disappear as soon as the disk leaves the server.
+
 Executing a string search directly against unencrypted WiredTiger database files confirms that PHI and payment data reside in cleartext on disk:
 
 ```bash

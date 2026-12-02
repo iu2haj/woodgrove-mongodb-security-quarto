@@ -24,6 +24,13 @@ Envelope encryption uses a two-tier hierarchy:
 1. **Customer Master Key (CMK):** Stored outside the database in a KMS provider: `local` (lab only), AWS KMS, Azure Key Vault, GCP Cloud KMS, or any KMIP-compliant key manager (e.g., HashiCorp Vault Enterprise).
 2. **Data Encryption Keys (DEKs):** Stored inside the database in an `encryption.__keyVault` collection, encrypted by the CMK.
 
+::: {.callout-caution title="In the News: Valid Credentials, Plaintext Data"}
+- **Anthem (2015).** Attackers used stolen administrator credentials to query the U.S. health insurer's data warehouse and extracted up to 78.8 million records with names, dates of birth, Social Security numbers, addresses and employment data. Reports noted that the database was not encrypted at the field level. Because the attackers logged in like legitimate administrators, storage encryption would not have helped ([PCWorld](https://www.pcworld.com/article/432061/anthems-latest-breach-estimate-says-788-million-were-affected.html)). Anthem later paid \$115 million to settle class actions and \$16 million to the U.S. Department of Health and Human Services.
+- **British Airways (2018).** When the UK Information Commissioner's Office fined British Airways £20 million in 2020, it noted that the airline had been storing payment card details in plaintext log files ([The Register](https://www.theregister.com/2020/10/16/british_airways_ico_fine_20m/)).
+
+CSFLE addresses exactly this scenario. When fields are encrypted in the application and the keys live outside the database, holding database credentials is no longer the same as holding the data.
+:::
+
 ## Deterministic vs. Random Encryption {#sec-ch06-modes}
 
 | Encryption Type | Cryptographic Algorithm | Database Capability | Security Profile | Recommended Fields |
@@ -34,6 +41,10 @@ Envelope encryption uses a two-tier hierarchy:
 ## Python Lab: CSFLE with PyMongo {#sec-ch06-lab}
 
 Prerequisites: `pip install "pymongo[encryption]"` and the **Automatic Encryption Shared Library** (`mongo_crypt_v1.so`, version 9.0 or later) downloaded from the MongoDB Download Center. Automatic encryption parses each command locally with this library to find the fields that must be encrypted. The older `mongocryptd` helper process is deprecated in MongoDB 9.0.
+
+> **Scope:** Two places. Key creation runs once, as the key custodian. The auto-encrypting client runs inside the KYC microservice on every read and write.
+>
+> **Gap addressed:** Closes the gap that Encryption at Rest leaves open: plaintext visible to anyone with a valid database session, including DBAs, backup operators and an attacker holding stolen admin credentials. Fields are encrypted before they leave the application.
 
 `csfle_woodgrove.py`:
 
@@ -186,6 +197,10 @@ Expected output:
 ## Red Team vs. Blue Team: DBA Dump and Frequency Analysis {#sec-ch06-verify}
 
 **Red Team (Raw DB Inspection via Unencrypted Client):**
+
+> **Scope:** `mongosh` as the most privileged database user (`root`), simulating a rogue DBA or an attacker who has stolen admin credentials.
+>
+> **Gap addressed:** Verifies that database privileges no longer equal data access. Without the CMK, even `root` sees only ciphertext.
 
 Connecting via standard `mongosh` without access to the CMK (here even as the `root` break-glass DBA) yields only ciphertext:
 

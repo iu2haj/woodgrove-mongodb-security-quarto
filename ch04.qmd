@@ -10,9 +10,20 @@ Static credential mechanisms such as SCRAM-SHA-256 are susceptible to credential
 | **Microservices** | KYC Portal, Billing Engine | Native X.509 Certificate Auth | Passwordless, tied to PKI identity. |
 | **Legacy Systems** | Mainframe Batch Jobs | Enterprise LDAP / PAM (deprecated, see below) | Centralized directory sync. |
 
+::: {.callout-caution title="In the News: One Password Away from Disaster"}
+- **Change Healthcare (2024).** UnitedHealth Group's CEO told the U.S. Congress that attackers used stolen credentials to log in to a Change Healthcare Citrix remote-access portal that "did not have multifactor authentication". They moved laterally, exfiltrated data, and deployed ransomware nine days later, disrupting healthcare payments across the United States ([TechCrunch](https://techcrunch.com/2024/04/30/uhg-change-healthcare-ransomware-compromised-credentials-mfa)).
+- **Snowflake customer breaches (2024).** Mandiant traced a wave of data thefts from Snowflake customer accounts, including Ticketmaster, Santander and AT&T, to credentials harvested by infostealer malware, some dating back to 2020. A key contributing factor was that the affected accounts did not enforce MFA ([TechCrunch](https://techcrunch.com/2024/06/05/snowflake-customer-passwords-found-online-infostealing-malware/)).
+
+In both cases the data platform worked as designed. The weakness was a password that was enough to get in. This chapter removes passwords from the database entirely: X.509 certificates for services and IdP-enforced MFA for humans.
+:::
+
 ## Step 0: Bootstrap an Administrator Before Enabling Authorization {#sec-ch04-bootstrap}
 
 When `security.authorization` is first enabled, the database has no users. MongoDB's **localhost exception** allows a client connected through the loopback interface to create exactly one first user; after that the exception closes. We use it to create a break-glass administrator authenticated by its own X.509 certificate, signed by the CA from @sec-ch03-pki.
+
+> **Scope:** Offline PKI workstation, once. The resulting `dba-breakglass.pem` is stored on a hardware token in a safe.
+>
+> **Gap addressed:** Avoids a classic lock-out-or-backdoor dilemma. Enabling authorization requires a first administrator, and this one has no reusable password that could be phished or leaked.
 
 ```bash
 cd ~/woodgrove-pki
@@ -42,6 +53,10 @@ subject=CN=dba-breakglass,OU=DBA,O=Woodgrove Insurance,L=Miami,ST=FL,C=US
 ## Solution 1: 2FA for Human Operators via OIDC (MongoDB Enterprise) {#sec-ch04-oidc}
 
 MongoDB Enterprise supports OpenID Connect (OIDC) on Linux, allowing database authentication via enterprise Identity Providers (IdPs) such as Microsoft Entra ID, Okta, or Keycloak with enforced Multi-Factor Authentication. MFA is enforced by the IdP's sign-in policy; MongoDB only validates the signed, short-lived access token that the IdP issues afterwards.
+
+> **Scope:** Database host, `/etc/mongod.conf`, applied by a restart. The IdP application (`mongodb-enterprise`) must already be registered by the identity team.
+>
+> **Gap addressed:** Ends password-based access. SCRAM is disabled, humans must pass the IdP's MFA, and services must present certificates. A leaked password alone no longer opens the database.
 
 `/etc/mongod.conf` snippet (merged with the configuration from @sec-ch03-ear):
 
@@ -79,6 +94,10 @@ Field-by-field:
 | `requestScopes` | Extra scopes requested during the human flow. |
 | `authorizationClaim` | Token claim holding the user's groups. Each group `G` maps to a role named `woodgrove/G` in the `admin` database. |
 | `supportsHumanFlows` | `true` = interactive browser / device-code logins are allowed for this IdP. |
+
+> **Scope:** `mongosh` **on the database host itself**, immediately after the restart. The localhost exception works only over the loopback interface and only until the first user exists.
+>
+> **Gap addressed:** Creates the first administrator and closes the localhost exception. It also maps an IdP group to a database role, so that access is granted and revoked centrally in the IdP rather than user by user in MongoDB.
 
 Restart `mongod` with this configuration. Then, from a shell on the database server itself (so that the localhost exception applies), create the break-glass user and map the IdP group that DBAs belong to (`dba-team`) to database privileges:
 
@@ -118,6 +137,10 @@ Expected output:
 
 Human DBAs authenticate from `mongosh` using the IdP login flow. Because the server still enforces mutual TLS, the DBA's workstation must also present a client certificate: the device certificate becomes a second, independent factor alongside the MFA-protected IdP login.
 
+> **Scope:** DBA workstation or jump host, each time an operator needs interactive access.
+>
+> **Gap addressed:** Gives human access two independent factors: the IdP's MFA-protected login and a device certificate. A stolen password, or a stolen laptop on its own, is not enough to log in.
+
 ```bash
 # --oidcFlows=auth-code   opens the system browser (default; the IdP client must
 #                         allow the redirect URI http://localhost:27097/redirect)
@@ -142,6 +165,10 @@ Enter the following code on that page: WDJB-MJHT
 
 ## Solution 2: X.509 Authentication for Python Microservices {#sec-ch04-x509}
 
+> **Scope:** PKI workstation, once per service certificate.
+>
+> **Gap addressed:** Prevents a subtle misconfiguration: a user created with the DN in the wrong order can never authenticate, which tempts teams to fall back to passwords.
+
 Extract the exact RFC 2253 Subject Distinguished Name (DN) from the client certificate:
 
 ```bash
@@ -156,6 +183,10 @@ Expected output:
 ```text
 subject=CN=svc-kyc-python,OU=KYC Microservice,O=Woodgrove Insurance,L=Miami,ST=FL,C=US
 ```
+
+> **Scope:** `mongosh`, authenticated as the break-glass DBA, once per new service identity.
+>
+> **Gap addressed:** Binds the microservice's certificate to a database user, so that the service authenticates without any secret in code or configuration.
 
 Register the subject user inside the `$external` authentication database via `mongosh` (authenticated as the break-glass DBA):
 
@@ -177,6 +208,10 @@ Expected output:
 ```text
 { ok: 1 }
 ```
+
+> **Scope:** KYC microservice host, executed at service start-up (connection code).
+>
+> **Gap addressed:** Replaces hard-coded credentials in application code, the most common source of database credential leaks, with a certificate that can be rotated and revoked.
 
 Execute X.509 authentication via Python (`test_x509_auth.py`):
 
@@ -222,6 +257,10 @@ Atlas replaces manual LDAP/OIDC configuration files with Workforce Identity Fede
 :::
 
 ## Verification Lab: Red Team vs. Blue Team {#sec-ch04-lab}
+
+> **Scope:** CI pipeline or Blue Team workstation, after every authentication change.
+>
+> **Gap addressed:** Proves the two key properties: authenticated TLS without a database identity is not authorization, and a valid certificate-based identity works.
 
 `verify_auth_hardening.py`:
 

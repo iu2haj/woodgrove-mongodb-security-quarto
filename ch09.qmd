@@ -13,7 +13,15 @@ Exposing intuitive collection names (`customers`, `payment_methods`, `health_pro
 | `contracts` | `c_04_d9` | `1d66f582` |
 | `v_customers_callcenter` | `v_01_cc` | `0f22e891` |
 
+::: {.callout-caution title="In the News: The “Meow” Bot (2020)"}
+In July 2020, an automated campaign nicknamed "Meow" found unsecured Elasticsearch and MongoDB databases on the internet and destroyed them, leaving only entries suffixed with `-meow`. There was no ransom demand. More than 1,800 databases were wiped in the first days, and later counts reached thousands more ([BleepingComputer](https://www.bleepingcomputer.com/news/security/new-meow-attack-has-wiped-over-1-800-unsecured-databases/)). Campaigns like this are scripts: they enumerate, match patterns and act without a human looking at the data. Obfuscated names do not stop a determined attacker, but they defeat the pattern-matching step that automated tools rely on to prioritize targets such as `customers` or `payments`. They are a speed bump layered on top of the real barriers from Chapters 3 to 8, never a replacement for them.
+:::
+
 ## Application Mapping Layer Architecture {#sec-ch09-mapper}
+
+> **Scope:** Imported by every Woodgrove service. The encrypted mapping token is injected at deploy time from the secrets manager.
+>
+> **Gap addressed:** Denies automated tooling and opportunistic attackers the shortcut of finding high-value data by name, without forcing developers to write code against meaningless identifiers.
 
 `namespace_mapper.py`:
 
@@ -77,6 +85,10 @@ Expected output (the token differs on every run):
 [+] c_03_b1 resolves to payment_methods
 [+] Encrypted mapping token: gAAAAABnTX3kq9V1c8xZ0ePf...
 ```
+
+> **Scope:** `mongosh` as the break-glass DBA, during a maintenance window, once per environment.
+>
+> **Gap addressed:** Applies the obfuscated namespace to the live cluster, so that reconnaissance (`listDatabases` and `listCollections`) no longer advertises where PHI and IBANs are stored.
 
 Apply the mapping to the cluster with `mongosh`, authenticated as the break-glass DBA:
 

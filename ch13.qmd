@@ -11,6 +11,10 @@ Logging every database read introduces performance degradation and generates exc
 3. User and role mutations (`createUser`, `dropUser`, `grantRolesToUser`, `revokeRolesFromUser`, `createRole`, ...).
 4. Read/Write operations on high-sensitivity collections (health profiles and payment methods, stored as `db_wg_9f4a.c_02_f3` and `db_wg_9f4a.c_03_b1` after @sec-ch09).
 
+> **Scope:** Database host, `/etc/mongod.conf`, applied by a restart. The audit file is then shipped off the host by the log forwarder (@sec-ch13-worm).
+>
+> **Gap addressed:** Closes the repudiation gap from @sec-ch02: privileged changes, failed logins and every touch of health and payment data now leave evidence, without flooding storage with routine reads.
+
 `/etc/mongod.conf` (Targeted Audit Configuration):
 
 ```yaml
@@ -51,6 +55,10 @@ setParameter:
   auditAuthorizationSuccess: true
 ```
 
+> **Scope:** Blue Team workstation (attempt) and database host (log inspection), after every audit configuration change.
+>
+> **Gap addressed:** Proves that a forbidden access attempt actually produces an attributable audit record. An audit control that has never been tested is just an assumption.
+
 After restarting `mongod`, trigger an authorization failure as the KYC service, which has no privilege on the health collection:
 
 ```bash
@@ -82,6 +90,10 @@ MongoServerError[Unauthorized]: not authorized on db_wg_9f4a to execute command 
 ```
 
 `directRemote` is new in MongoDB 9.0: it records the actual TCP peer of the session even when a load balancer forwards a different client address through the PROXY protocol (`remote`). Forensics should rely on both fields.
+
+::: {.callout-caution title="In the News: Four Years Without Noticing (Marriott/Starwood)"}
+The intrusion into Starwood's guest reservation database began in 2014, two years before Marriott acquired the chain, and went **undetected until September 2018**. It exposed records of up to 339 million guests. In 2020 the UK ICO fined Marriott £18.4 million for failing to put appropriate technical and organisational measures in place ([Mayer Brown](https://www.mayerbrown.com/en/perspectives-events/publications/2020/11/marriott-international-inc-fined-18m-for-personal-data-breach-by-the-uk-ico-under-the-gdpr)). Without a reliable audit trail, an organization cannot tell when a breach started, what was taken, or whom to notify. That makes the GDPR Art. 33 and 34 decisions impossible to make with confidence.
+:::
 
 ## Log Protection and Immutability (WORM) {#sec-ch13-worm}
 
