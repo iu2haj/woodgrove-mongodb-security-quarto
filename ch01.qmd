@@ -1,4 +1,4 @@
-# The Insurance and Pension Case Study {#sec-ch01}
+# Introduction to the Case Study {#sec-ch01}
 
 ## Business Context and Data Value {#sec-ch01-business}
 
