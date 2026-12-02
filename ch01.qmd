@@ -2,10 +2,10 @@
 
 ## Business Context and Data Value {#sec-ch01-business}
 
-Woodgrove Insurance is an enterprise financial institution managing Term Life/Accident policies (TCM) and a private Open Pension Fund. Databases storing insurance and pension assets represent high-value targets for threat actors because they aggregate four critical categories of sensitive data:
+Woodgrove Insurance is an enterprise financial institution managing Term Life and Accident insurance policies and a private Open Pension Fund. Databases storing insurance and pension assets represent high-value targets for threat actors because they aggregate four critical categories of sensitive data:
 
 1. **Personally Identifiable Information (PII):** Full legal name, date of birth, tax identification number, home address.
-2. **Financial and Income Data:** Gross annual income (RAL), pension contributions (TFR), investment portfolio allocations.
+2. **Financial and Income Data:** Gross annual income, pension contributions (including deferred severance-pay accruals), investment portfolio allocations.
 3. **Payment Instruments:** IBAN codes, SEPA direct debit mandates, credit card references.
 4. **Protected Health Information (PHI / GDPR Art. 9):** Medical questionnaires, ICD-10 diagnostic codes, smoker status, body mass index (BMI).
 
@@ -32,7 +32,7 @@ To balance query performance with regulatory isolation, Woodgrove Insurance segr
 | `customers` | Embedded identity documents, contact methods, and KYC status. | Confidential (PII) | GDPR Art. 6 |
 | `health_profiles` | Referenced by `customer_id`. Contains medical history, ICD-10 codes, BMI. | Strictly Confidential | GDPR Art. 9 |
 | `payment_methods` | Referenced by `customer_id`. Direct debit SEPA IBANs and payment tokens. | Confidential (Financial) | PCI-DSS / PSD2 |
-| `contracts` | Referenced by `customer_id`. Policy details, coverage limits, TFR allocations. | Confidential (Financial) | IDD / Local Regulations |
+| `contracts` | Referenced by `customer_id`. Policy details, coverage limits, pension contribution allocations. | Confidential (Financial) | IDD / Local Regulations |
 
 ## Lab Setup: MongoDB Enterprise on VM (and Atlas Note) {#sec-ch01-lab}
 

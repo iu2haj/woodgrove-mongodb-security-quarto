@@ -8,7 +8,7 @@
 | **BMI** | Body Mass Index |
 | **BSON** | Binary JSON |
 | **BYOK** | Bring Your Own Key |
-| **CA** | Certification Authority |
+| **CA** | Certificate Authority |
 | **CMK** | Customer Master Key |
 | **CSFLE** | Client-Side Field Level Encryption |
 | **DBA** | Database Administrator |
@@ -32,7 +32,6 @@
 | **PoLP** | Principle of Least Privilege |
 | **PSD2** | Payment Services Directive 2 |
 | **QE** | Queryable Encryption |
-| **RAL** | Gross Annual Income (*Retribuzione Annua Lorda*) |
 | **RBAC** | Role-Based Access Control |
 | **RSA-OAEP** | RSA Optimal Asymmetric Encryption Padding |
 | **SAN** | Subject Alternative Name |
@@ -41,7 +40,5 @@
 | **SIEM** | Security Information and Event Management |
 | **SOC** | Security Operations Center |
 | **STRIDE** | Spoofing, Tampering, Repudiation, Information Disclosure, DoS, Elevation of Privilege |
-| **TCM** | Term Life Insurance Policy (*Polizza Temporanea Caso Morte*) |
-| **TFR** | Severance Pay / Pension Contribution (*Trattamento di Fine Rapporto*) |
 | **TLS** | Transport Layer Security |
 | **WORM** | Write Once, Read Many |

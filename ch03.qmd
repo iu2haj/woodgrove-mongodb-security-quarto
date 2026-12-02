@@ -14,7 +14,7 @@ Mutual TLS (mTLS) enforces cryptographically signed identities for both server a
 
 ## Building an Internal PKI with OpenSSL {#sec-ch03-pki}
 
-Generate a dedicated Certification Authority (CA) and certificates with strict permissions:
+Generate a dedicated Certificate Authority (CA) and certificates with strict permissions:
 
 ```bash
 # 1. Create CA Key and Certificate

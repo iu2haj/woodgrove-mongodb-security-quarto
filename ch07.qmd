@@ -13,7 +13,7 @@ QE maintains internal metadata collections alongside the main data collection:
 
 For Woodgrove Insurance, we configure Queryable Encryption for three sensitive data attributes:
 
-1. **Income / RAL:** Range queries (`$gte`, `$lte`) to evaluate pension plan eligibility without server-side decryption.
+1. **Gross Annual Income:** Range queries (`$gte`, `$lte`) to evaluate pension plan eligibility without server-side decryption.
 2. **Body Mass Index (BMI):** Range queries to evaluate life insurance underwriting risk tiers.
 3. **Tax ID:** Encrypted equality queries.
 
