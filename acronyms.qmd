@@ -8,12 +8,18 @@
 | **BMI** | Body Mass Index |
 | **BSON** | Binary JSON |
 | **BYOK** | Bring Your Own Key |
-| **CA** | Certification Authority |
+| **CA** | Certificate Authority |
+| **CDE** | Cardholder Data Environment (PCI DSS) |
 | **CMK** | Customer Master Key |
 | **CSFLE** | Client-Side Field Level Encryption |
 | **DBA** | Database Administrator |
 | **DEK** | Data Encryption Key |
 | **DN** | Distinguished Name |
+| **DORA** | Digital Operational Resilience Act (Regulation (EU) 2022/2554) |
+| **DPIA** | Data Protection Impact Assessment (GDPR Art. 35) |
+| **DPO** | Data Protection Officer (GDPR Art. 37) |
+| **EEA** | European Economic Area |
+| **EPC** | European Payments Council |
 | **GDPR** | General Data Protection Regulation (EU 2016/679) |
 | **HSM** | Hardware Security Module |
 | **IBAN** | International Bank Account Number |
@@ -27,21 +33,25 @@
 | **mTLS** | Mutual Transport Layer Security |
 | **OIDC** | OpenID Connect |
 | **PAM** | Pluggable Authentication Modules |
-| **PCI-DSS** | Payment Card Industry Data Security Standard |
+| **PAN** | Primary Account Number (payment card number) |
+| **PCI DSS** | Payment Card Industry Data Security Standard (v4.0.1) |
 | **PHI / PII** | Protected Health Information / Personally Identifiable Information |
 | **PoLP** | Principle of Least Privilege |
-| **PSD2** | Payment Services Directive 2 |
+| **PSD2** | Revised Payment Services Directive (Directive (EU) 2015/2366) |
 | **QE** | Queryable Encryption |
-| **RAL** | Gross Annual Income (*Retribuzione Annua Lorda*) |
+| **QSA** | Qualified Security Assessor (PCI DSS) |
 | **RBAC** | Role-Based Access Control |
 | **RSA-OAEP** | RSA Optimal Asymmetric Encryption Padding |
+| **SAD** | Sensitive Authentication Data (PCI DSS) |
 | **SAN** | Subject Alternative Name |
+| **SCA** | Strong Customer Authentication (PSD2 Art. 97) |
 | **SCRAM** | Salted Challenge Response Authentication Mechanism |
+| **SDD** | SEPA Direct Debit |
 | **SEPA** | Single Euro Payments Area |
 | **SIEM** | Security Information and Event Management |
 | **SOC** | Security Operations Center |
 | **STRIDE** | Spoofing, Tampering, Repudiation, Information Disclosure, DoS, Elevation of Privilege |
-| **TCM** | Term Life Insurance Policy (*Polizza Temporanea Caso Morte*) |
-| **TFR** | Severance Pay / Pension Contribution (*Trattamento di Fine Rapporto*) |
 | **TLS** | Transport Layer Security |
+| **UMR** | Unique Mandate Reference (SEPA Direct Debit) |
+| **VoP** | Verification of Payee (Regulation (EU) 2024/886) |
 | **WORM** | Write Once, Read Many |

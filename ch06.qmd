@@ -21,8 +21,15 @@ Client-Side Field Level Encryption (CSFLE) provides a zero-trust cryptographic m
 
 Envelope encryption uses a two-tier hierarchy:
 
-1. **Customer Master Key (CMK):** Stored securely in an external KMS (Local Keyfile, AWS KMS, Azure Key Vault, or HashiCorp Vault).
+1. **Customer Master Key (CMK):** Stored outside the database in a KMS provider: `local` (lab only), AWS KMS, Azure Key Vault, GCP Cloud KMS, or any KMIP-compliant key manager (e.g., HashiCorp Vault Enterprise).
 2. **Data Encryption Keys (DEKs):** Stored inside the database in an `encryption.__keyVault` collection, encrypted by the CMK.
+
+::: {.callout-caution title="In the News: Valid Credentials, Plaintext Data"}
+- **Anthem (2015).** Attackers used stolen administrator credentials to query the U.S. health insurer's data warehouse and extracted up to 78.8 million records with names, dates of birth, Social Security numbers, addresses and employment data. Reports noted that the database was not encrypted at the field level. Because the attackers logged in like legitimate administrators, storage encryption would not have helped ([PCWorld](https://www.pcworld.com/article/432061/anthems-latest-breach-estimate-says-788-million-were-affected.html)). Anthem later paid \$115 million to settle class actions and \$16 million to the U.S. Department of Health and Human Services.
+- **British Airways (2018).** When the UK Information Commissioner's Office fined British Airways £20 million in 2020, it noted that the airline had been storing payment card details in plaintext log files ([The Register](https://www.theregister.com/2020/10/16/british_airways_ico_fine_20m/)).
+
+CSFLE addresses exactly this scenario. When fields are encrypted in the application and the keys live outside the database, holding database credentials is no longer the same as holding the data.
+:::
 
 ## Deterministic vs. Random Encryption {#sec-ch06-modes}
 
@@ -33,59 +40,98 @@ Envelope encryption uses a two-tier hierarchy:
 
 ## Python Lab: CSFLE with PyMongo {#sec-ch06-lab}
 
+Prerequisites: `pip install "pymongo[encryption]"` and the **Automatic Encryption Shared Library** (`mongo_crypt_v1.so`, version 9.0 or later) downloaded from the MongoDB Download Center. Automatic encryption parses each command locally with this library to find the fields that must be encrypted. The older `mongocryptd` helper process is deprecated in MongoDB 9.0.
+
+> **Scope:** Two places. Key creation runs once, as the key custodian. The auto-encrypting client runs inside the KYC microservice on every read and write.
+>
+> **Gap addressed:** Closes the gap that Encryption at Rest leaves open: plaintext visible to anyone with a valid database session, including DBAs, backup operators and an attacker holding stolen admin credentials. Fields are encrypted before they leave the application.
+
 `csfle_woodgrove.py`:
 
 ```python
 import os
-import base64
 from pymongo import MongoClient
-from pymongo.encryption import ClientEncryption, AutoEncryptionOpts
+from pymongo.encryption import ClientEncryption
+from pymongo.encryption_options import AutoEncryptionOpts
 
-# 1. Setup Master Key (96-byte local key for lab environment)
-KMS_PROVIDERS = {
-    "local": {
-        "key": os.urandom(96)
-    }
-}
+# ---------------------------------------------------------------------------
+# 1. Customer Master Key (CMK).
+#    The "local" KMS provider takes a 96-byte key. We persist it to a file so
+#    that the DEKs created on the first run can still be decrypted on later
+#    runs: a key regenerated at every start would make all data unreadable.
+#    LAB ONLY - in production the CMK never leaves AWS KMS / Azure Key Vault /
+#    GCP KMS / a KMIP server, and the provider entry holds credentials instead.
+# ---------------------------------------------------------------------------
+MASTER_KEY_PATH = "master-key.bin"
+if not os.path.exists(MASTER_KEY_PATH):
+    with open(MASTER_KEY_PATH, "wb") as f:
+        f.write(os.urandom(96))
+    os.chmod(MASTER_KEY_PATH, 0o600)
+with open(MASTER_KEY_PATH, "rb") as f:
+    KMS_PROVIDERS = {"local": {"key": f.read()}}
+
+# Namespace (database.collection) where the encrypted DEKs are stored.
 KEY_VAULT_NAMESPACE = "encryption.__keyVault"
+# Path to the Automatic Encryption Shared Library (adjust to your install).
+CRYPT_SHARED_LIB = "/opt/mongodb/crypt_shared/lib/mongo_crypt_v1.so"
 
-client = MongoClient(
-    "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
-    tls=True,
-    tlsCertificateKeyFile="python-client.pem",
-    tlsCAFile="woodgrove-ca.crt"
-)
+TLS_OPTS = dict(tls=True, tlsCAFile="woodgrove-ca.crt")
+URI = "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509"
 
-# 2. Ensure Key Vault Indexing
+# ---------------------------------------------------------------------------
+# 2. Key-custodian connection (break-glass DBA certificate, see Chapter 5).
+#    Only this identity may create indexes and keys in the key vault.
+# ---------------------------------------------------------------------------
+admin_client = MongoClient(URI, tlsCertificateKeyFile="dba-breakglass.pem", **TLS_OPTS)
+
+# A unique index on keyAltNames guarantees that a human-readable key name
+# ("kyc_dek") can never point to two different keys. The partial filter
+# skips keys that have no alternate name.
 key_vault_db, key_vault_coll = KEY_VAULT_NAMESPACE.split(".")
-client[key_vault_db][key_vault_coll].create_index(
+admin_client[key_vault_db][key_vault_coll].create_index(
     "keyAltNames", unique=True, partialFilterExpression={"keyAltNames": {"$exists": True}}
 )
 
-# 3. Create Data Encryption Key (DEK)
+# ---------------------------------------------------------------------------
+# 3. Data Encryption Key (DEK).
+#    ClientEncryption performs explicit key-management operations. The DEK is
+#    generated client-side, wrapped (encrypted) with the CMK, and stored in
+#    the key vault. Re-use the existing key on later runs.
+# ---------------------------------------------------------------------------
 client_encryption = ClientEncryption(
     KMS_PROVIDERS,
     KEY_VAULT_NAMESPACE,
-    client,
-    client.codec_options
+    admin_client,
+    admin_client.codec_options
 )
-dek_id = client_encryption.create_data_key("local", key_alt_names=["kyc_dek"])
+existing = client_encryption.get_key_by_alt_name("kyc_dek")
+dek_id = existing["_id"] if existing else client_encryption.create_data_key(
+    "local", key_alt_names=["kyc_dek"]
+)
 
-# 4. Define Encryption Schema Map
+# ---------------------------------------------------------------------------
+# 4. Encryption schema map (JSON Schema syntax with the "encrypt" keyword).
+#    The driver uses it to decide, field by field, what to encrypt and how.
+#    Keeping it in the client (not only on the server) prevents a malicious
+#    server from serving a schema that disables encryption.
+# ---------------------------------------------------------------------------
 SCHEMA_MAP = {
     "woodgrove_insurance.customers": {
         "bsonType": "object",
+        "encryptMetadata": {"keyId": [dek_id]},   # Default DEK for every field below
         "properties": {
             "tax_id": {
                 "encrypt": {
-                    "keyId": [dek_id],
+                    # Deterministic: same plaintext -> same ciphertext, which
+                    # enables exact-match queries on the encrypted value.
                     "algorithm": "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic",
                     "bsonType": "string"
                 }
             },
             "annual_income": {
                 "encrypt": {
-                    "keyId": [dek_id],
+                    # Random: same plaintext -> different ciphertext each time.
+                    # Not queryable, but immune to frequency analysis.
                     "algorithm": "AEAD_AES_256_CBC_HMAC_SHA_512-Random",
                     "bsonType": "double"
                 }
@@ -94,47 +140,93 @@ SCHEMA_MAP = {
     }
 }
 
-# 5. Initialize Auto-Encrypting Client
+# ---------------------------------------------------------------------------
+# 5. Auto-encrypting client for the KYC microservice (least-privilege cert).
+#    role_kyc_service grants "find" on the key vault, which is all the driver
+#    needs to fetch and unwrap the DEK at runtime.
+# ---------------------------------------------------------------------------
 auto_encryption_opts = AutoEncryptionOpts(
     KMS_PROVIDERS,
     KEY_VAULT_NAMESPACE,
-    schema_map=SCHEMA_MAP
+    schema_map=SCHEMA_MAP,
+    crypt_shared_lib_path=CRYPT_SHARED_LIB,
+    crypt_shared_lib_required=True   # Fail fast instead of falling back to mongocryptd
 )
 
 secure_client = MongoClient(
-    "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
-    tls=True,
+    URI,
     tlsCertificateKeyFile="python-client.pem",
-    tlsCAFile="woodgrove-ca.crt",
-    auto_encryption_opts=auto_encryption_opts
+    auto_encryption_opts=auto_encryption_opts,
+    **TLS_OPTS
 )
 
 db = secure_client["woodgrove_insurance"]
 
-# Write Record
-db.customers.insert_one({
-    "_id": "csfle-user-01",
-    "tax_id": "TX123456789",
-    "first_name": "Alice",
-    "last_name": "Smith",
-    "email": "alice@woodgrove.com",
-    "phone": "555-0199",
-    "annual_income": 95000.00
-})
+# Write: the application passes plaintext; tax_id and annual_income leave the
+# process already encrypted as BinData subtype 6. replace_one(upsert=True)
+# keeps the lab re-runnable (role_kyc_service has insert + update, not remove).
+db.customers.replace_one(
+    {"_id": "csfle-user-01"},
+    {
+        "_id": "csfle-user-01",
+        "tax_id": "TX123456789",
+        "first_name": "Alice",
+        "last_name": "Smith",
+        "email": "alice@woodgrove.com",
+        "phone": "555-0199",
+        "annual_income": 95000.00
+    },
+    upsert=True
+)
+print("[+] Encrypted document successfully written via CSFLE.")
 
-print("[+] Encrypted document successfully inserted via CSFLE.")
+# Read: the equality filter on tax_id is encrypted deterministically by the
+# driver before it is sent, matched server-side on ciphertext, and the result
+# is decrypted transparently on the way back.
+doc = db.customers.find_one({"tax_id": "TX123456789"})
+print(f"[+] Decrypted by authorized client: tax_id={doc['tax_id']} annual_income={doc['annual_income']}")
+```
+
+Expected output:
+
+```text
+[+] Encrypted document successfully written via CSFLE.
+[+] Decrypted by authorized client: tax_id=TX123456789 annual_income=95000.0
 ```
 
 ## Red Team vs. Blue Team: DBA Dump and Frequency Analysis {#sec-ch06-verify}
 
 **Red Team (Raw DB Inspection via Unencrypted Client):**
 
-Connecting via standard `mongosh` without decryption keys yields raw BSON representations:
+> **Scope:** `mongosh` as the most privileged database user (`root`), simulating a rogue DBA or an attacker who has stolen admin credentials.
+>
+> **Gap addressed:** Verifies that database privileges no longer equal data access. Without the CMK, even `root` sees only ciphertext.
+
+Connecting via standard `mongosh` without access to the CMK (here even as the `root` break-glass DBA) yields only ciphertext:
 
 ```javascript
-db.customers.findOne({_id: "csfle-user-01"});
-// Result: tax_id and annual_income appear as BinData(6, "...")
+// mongosh --host 127.0.0.1 --tls --tlsCAFile woodgrove-ca.crt \
+//   --tlsCertificateKeyFile dba-breakglass.pem \
+//   --authenticationMechanism MONGODB-X509 --authenticationDatabase '$external'
+use woodgrove_insurance;
+
+// No auto-encryption options: the shell returns the stored bytes as-is.
+db.customers.findOne({ _id: "csfle-user-01" }, { tax_id: 1, annual_income: 1, first_name: 1 });
 ```
+
+Expected output: the encrypted fields are displayed as `Binary` values of subtype `6`, while unencrypted fields remain readable.
+
+```text
+switched to db woodgrove_insurance
+{
+  _id: 'csfle-user-01',
+  tax_id: Binary.createFromBase64('AV7kQ1Lf9k2Ygk6l6kQ5mXUCi4yC2k9hP0n6x0r4p1lq0VvT1g3ZbJw...', 6),
+  first_name: 'Alice',
+  annual_income: Binary.createFromBase64('AnzkQ1Lf9k2Ygk6l6kQ5mXUBKQh7cJ0q2t4p9mV7wR0nY8eKxL6c...', 6)
+}
+```
+
+The first byte of each payload identifies the algorithm (`0x01` deterministic, shown as Base64 `AV...`; `0x02` random, shown as `An...`), followed by the 16-byte DEK UUID.
 
 ::: {.callout-warning title="Blue Team Security Rule"}
 Never apply deterministic encryption to fields with low entropy (e.g., `smoker: true/false` or gender). Attacker frequency analysis on deterministic ciphertexts can infer underlying values without cracking AES keys.

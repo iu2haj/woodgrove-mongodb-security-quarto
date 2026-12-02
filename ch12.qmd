@@ -2,35 +2,100 @@
 
 ## Key Caching (DEK) and Connection Pooling in PyMongo {#sec-ch12-pool}
 
+> **Scope:** Connection factory of every production service. MongoClient is created once per process and reused.
+>
+> **Gap addressed:** Prevents the most common reason teams disable encryption, which is latency. Pooling removes repeated TLS and X.509 handshakes, and DEK caching removes repeated KMS calls, with a bounded cache lifetime so revoked keys stop working quickly.
+
 To minimize cryptographic latency overhead, configure connection pooling and DEK cache expiration explicitly within application drivers:
 
 ```python
 from pymongo import MongoClient
+from pymongo.encryption_options import AutoEncryptionOpts
 
-# Production Driver Optimization Profile
+with open("master-key.bin", "rb") as f:
+    KMS_PROVIDERS = {"local": {"key": f.read()}}
+
+auto_encryption_opts = AutoEncryptionOpts(
+    KMS_PROVIDERS,
+    "encryption.__keyVault",
+    crypt_shared_lib_path="/opt/mongodb/crypt_shared/lib/mongo_crypt_v1.so",
+    crypt_shared_lib_required=True,
+    # Decrypted DEKs are cached in client memory for this long (default
+    # 60,000 ms). A longer TTL means fewer key-vault reads and KMS round trips;
+    # a shorter TTL shrinks the window in which a revoked or crypto-shredded
+    # key is still usable by a running process. 0 = never expire.
+    key_expiration_ms=300_000,
+)
+
+# Production driver optimization profile
 optimized_client = MongoClient(
     "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
     tls=True,
     tlsCertificateKeyFile="python-client.pem",
     tlsCAFile="woodgrove-ca.crt",
+    # Keep 10 authenticated TLS connections open at all times: each new
+    # connection costs a TCP + TLS 1.3 handshake + X.509 authentication.
     minPoolSize=10,
+    # Upper bound on concurrent connections per server from this process.
     maxPoolSize=100,
+    # Close connections idle for more than 45 s (stay under firewall/LB idle timeouts).
     maxIdleTimeMS=45000,
-    serverSelectionTimeoutMS=5000
+    # Fail fast (5 s) instead of the 30 s default when no server is reachable.
+    serverSelectionTimeoutMS=5000,
+    auto_encryption_opts=auto_encryption_opts,
 )
 ```
 
 ## Optimizing Queryable Encryption (QE) {#sec-ch12-qe}
 
-For fields using Queryable Encryption range indexes, calibrate precision and bounds to restrict state collection growth:
+For fields using Queryable Encryption range indexes, calibrate precision and bounds to restrict metadata growth:
 
 - **Income Range Bounds:** `min: 0`, `max: 500000`, `precision: 0`, `sparsity: 2`.
 - **BMI Range Bounds:** `min: 10.0`, `max: 60.0`, `precision: 1`, `sparsity: 2`.
 
-Periodically execute state compaction commands to reclaim storage space:
+Every insert or update of an encrypted field adds entries to the `.ecoc` collection. Periodically run compaction to merge them into the `.esc` collection and reclaim space. The command needs **compaction tokens** derived from the DEKs, so it must be sent through a QE-enabled client; the driver adds the tokens automatically. A plain `mongosh` session without encryption options is rejected.
 
-```javascript
-db.runCommand({ compactStructuredEncryptionData: "health_profiles_qe" });
+> **Scope:** Scheduled maintenance job (for example, nightly), as the key custodian.
+>
+> **Gap addressed:** Keeps Queryable Encryption metadata from growing without bound, which would otherwise degrade performance and tempt operators to drop encryption on busy fields.
+
+`qe_compact.py`:
+
+```python
+from pymongo import MongoClient
+from pymongo.encryption_options import AutoEncryptionOpts
+
+with open("master-key.bin", "rb") as f:
+    KMS_PROVIDERS = {"local": {"key": f.read()}}
+
+qe_client = MongoClient(
+    "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
+    tls=True, tlsCAFile="woodgrove-ca.crt", tlsCertificateKeyFile="dba-breakglass.pem",
+    auto_encryption_opts=AutoEncryptionOpts(
+        KMS_PROVIDERS, "encryption.__keyVault",
+        crypt_shared_lib_path="/opt/mongodb/crypt_shared/lib/mongo_crypt_v1.so",
+        crypt_shared_lib_required=True,
+    ),
+)
+db = qe_client["woodgrove_insurance"]
+
+# Before: number of pending state changes waiting in the ECOC.
+print("[*] ECOC entries before:", db["enxcol_.health_profiles_qe.ecoc"].estimated_document_count())
+
+# The driver rewrites this into
+#   {compactStructuredEncryptionData: "health_profiles_qe", compactionTokens: {...}}
+result = db.command("compactStructuredEncryptionData", "health_profiles_qe")
+print("[+] Compaction stats:", result["stats"])
+
+print("[*] ECOC entries after:", db["enxcol_.health_profiles_qe.ecoc"].estimated_document_count())
+```
+
+Expected output (counts depend on how many writes occurred since the last compaction):
+
+```text
+[*] ECOC entries before: 9
+[+] Compaction stats: {'ecoc': {'read': 9, 'deleted': 9}, 'esc': {'read': 9, 'inserted': 3, 'updated': 0, 'deleted': 6}}
+[*] ECOC entries after: 0
 ```
 
 ## Index Design and Security Decision Matrix {#sec-ch12-matrix}
@@ -42,6 +107,27 @@ db.runCommand({ compactStructuredEncryptionData: "health_profiles_qe" });
 | `bmi` | Underwriting Risk Tiers | Queryable Encryption (QE) | Encrypted Range Index |
 | `identity_blob` | Front-End Write Only | Asymmetric Hybrid RSA-4096 | No Index (Blob Payload) |
 | `email` | Call Center Display | Read-Only Masked View | Index on Base Collection |
+
+> **Scope:** `mongosh` as the break-glass DBA, once, during a schema deployment.
+>
+> **Gap addressed:** Makes encrypted equality lookups fast, so that encryption does not create a slow-query denial-of-service risk on the KYC portal.
+
+The single-field index on the deterministically encrypted `tax_id` is created like any other index, because the server only ever sees ciphertext:
+
+```javascript
+use woodgrove_insurance;
+
+// Index the ciphertext. Equality lookups from a CSFLE client encrypt the
+// filter value deterministically, so they hit this index directly.
+db.customers.createIndex({ tax_id: 1 }, { name: "ix_tax_id_enc" });
+```
+
+Expected output:
+
+```text
+switched to db woodgrove_insurance
+ix_tax_id_enc
+```
 
 ::: {.callout-note title="MongoDB Atlas Equivalent"}
 Atlas Performance Advisor monitors index usage on encrypted collections, providing optimization recommendations while alerting when WiredTiger dirty cache thresholds exceed 20%.

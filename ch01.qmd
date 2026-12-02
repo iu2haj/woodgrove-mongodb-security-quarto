@@ -2,26 +2,171 @@
 
 ## Business Context and Data Value {#sec-ch01-business}
 
-Woodgrove Insurance is an enterprise financial institution managing Term Life/Accident policies (TCM) and a private Open Pension Fund. Databases storing insurance and pension assets represent high-value targets for threat actors because they aggregate four critical categories of sensitive data:
+Woodgrove Insurance is an enterprise financial institution managing Term Life and Accident insurance policies and a private Open Pension Fund. Databases storing insurance and pension assets represent high-value targets for threat actors because they aggregate four critical categories of sensitive data:
 
 1. **Personally Identifiable Information (PII):** Full legal name, date of birth, tax identification number, home address.
-2. **Financial and Income Data:** Gross annual income (RAL), pension contributions (TFR), investment portfolio allocations.
+2. **Financial and Income Data:** Gross annual income, pension contributions (including deferred severance-pay accruals), investment portfolio allocations.
 3. **Payment Instruments:** IBAN codes, SEPA direct debit mandates, credit card references.
 4. **Protected Health Information (PHI / GDPR Art. 9):** Medical questionnaires, ICD-10 diagnostic codes, smoker status, body mass index (BMI).
 
-Regulatory compliance requires mapping specific database controls to legal frameworks:
+These four categories do not carry equal risk, and the law does not treat them equally either. A leaked phone number is an incident. A leaked hypertension diagnosis, linked to a name and a pension balance, is a breach of special-category data. Under GDPR it can draw the highest tier of fines, it triggers notification duties measured in hours, and it does reputational damage that no insurer recovers from quickly. The rest of this chapter turns those obligations into concrete engineering requirements before the first line of configuration is written.
 
-- **GDPR Art. 9 (Special Categories of Data):** Mandates strict cryptographic isolation and explicit access controls for PHI.
-- **GDPR Art. 17 (Right to Erasure):** Requires verifiable data destruction. In immutable backup architectures, this is achieved via **Crypto-Shredding** (destroying the subject's unique Data Encryption Key).
-- **PCI-DSS & PSD2 / SEPA Regulations:** Demands network-level isolation, zero-plaintext storage of financial tokens, and strict auditability of write operations on payment instruments.
+## The Regulatory Perimeter {#sec-ch01-regulatory}
+
+Woodgrove's Chief Information Security Officer opens every architecture review with the same question: *"Which article makes us do this?"* Each control in this book must trace back to a specific legal or contractual requirement. A control with no requirement behind it is cost without justification, and a requirement with no control behind it is an audit finding waiting to happen. Three bodies of rules define Woodgrove's perimeter:
+
+| Framework | Legal Nature | Why It Applies to Woodgrove | Data in Scope |
+| :--- | :--- | :--- | :--- |
+| **GDPR** (Regulation (EU) 2016/679) | EU regulation, directly applicable in every Member State | Woodgrove processes personal data of EU residents as a **controller**. | All four collections. |
+| **PCI DSS v4.0.1** | Contractual standard imposed by the card brands through the acquiring bank | Woodgrove accepts card payments for premiums and stores card **references**. | Card tokens and any Primary Account Number (PAN) that reaches the database. |
+| **PSD2** (Directive (EU) 2015/2366) and the **SEPA Regulation** (Regulation (EU) No 260/2012) with the EPC SEPA Direct Debit Rulebooks | EU directive (transposed into national law), EU regulation, and binding scheme rules | Woodgrove is a **SEPA Direct Debit creditor** collecting monthly premiums and pension contributions, and pays out claims and pensions by SEPA Credit Transfer. | `payment_methods` (IBAN, BIC, mandate data), payout instructions. |
+
+::: {.callout-important title="A Common Scoping Mistake: IBANs Are Not PCI Data"}
+PCI DSS protects **payment card** account data: the PAN, cardholder name, expiry date, service code, and sensitive authentication data. An IBAN or a SEPA mandate is **not** cardholder data and does not bring a system into PCI scope. Woodgrove's IBANs are protected because GDPR, PSD2 and the SEPA rulebooks require it, and because an altered IBAN redirects real money. Woodgrove applies **PCI-grade controls** to `payment_methods` as an internal standard. Auditors should still see two separate scoping decisions: a narrow PCI Cardholder Data Environment (CDE) for card tokens, and a GDPR/PSD2 scope for bank data.
+:::
+
+### GDPR: The Articles That Shape the Architecture {#sec-ch01-gdpr}
+
+**Art. 4: Definitions that decide what counts.** Art. 4(1) defines *personal data* broadly: any information relating to an identified or identifiable natural person. A UUID that links a health profile to a customer is personal data. Art. 4(15) defines *data concerning health*, which covers BMI, smoker status and ICD-10 codes. Art. 4(5) defines *pseudonymisation*: data that can no longer be attributed to a person **without additional information kept separately**. Under this definition, a CSFLE-encrypted field whose key sits in an external KMS counts as pseudonymised. It does not count as anonymised, so it remains personal data.
+
+**Art. 5: The principles.** Three principles become database requirements:
+
+- **Art. 5(1)(c), data minimisation.** The call center has no need for income or full tax IDs. This drives the masked read-only view in @sec-ch05-views.
+- **Art. 5(1)(e), storage limitation.** Data must not be kept longer than necessary. This drives crypto-shredding of closed accounts (@sec-ch08-shredding).
+- **Art. 5(1)(f), integrity and confidentiality.** Data must be protected "against unauthorised or unlawful processing and against accidental loss, destruction or damage, using appropriate technical or organisational measures". This is the legal anchor for every encryption chapter.
+
+Art. 5(2) adds **accountability**: Woodgrove must be able to *demonstrate* compliance. Targeted audit logging (@sec-ch13) is how the database provides that evidence.
+
+**Art. 9: Special categories.** Art. 9(1) prohibits processing health data unless an Art. 9(2) exception applies. Life insurers typically rely on the policyholder's **explicit consent** (Art. 9(2)(a)), collected with the medical questionnaire, and on Art. 9(2)(f) when defending legal claims. Art. 9(4) lets Member States add further conditions for health data, and several have done so for insurers. Technically, health data must be isolated from data that does not need the same protection. That is why `health_profiles` is a separate collection with its own RBAC role (@sec-ch05) and its own encryption keys (@sec-ch07).
+
+**Art. 22: Automated underwriting.** When Woodgrove's pricing engine declines a policy or loads a premium based solely on BMI and smoker status, it is making an *automated decision with legal or similarly significant effects*. Art. 22(4) forbids basing such decisions on special-category data unless explicit consent (Art. 9(2)(a)) or substantial public interest (Art. 9(2)(g)) applies **and** suitable safeguards are in place. One such safeguard is the right to human intervention. The engineering consequence is that every underwriting read of encrypted BMI ranges (@sec-ch07) must be attributable to a service identity and logged, so that a contested decision can be reconstructed.
+
+**Art. 25: Data protection by design and by default.** Protection must be built in when the system is designed, not added later. Field-level encryption, least-privilege roles and obfuscated namespaces are the "by design" measures. Views that expose only masked fields are the "by default" measures.
+
+**Art. 32: Security of processing.** This is the article auditors quote most often. Art. 32(1) lists the measures the controller should implement "as appropriate":
+
+| Art. 32(1) | Requirement | Woodgrove Control | Chapter |
+| :--- | :--- | :--- | :--- |
+| (a) | Pseudonymisation and encryption of personal data | CSFLE, Queryable Encryption, hybrid RSA/AES, Encryption at Rest | @sec-ch03-ear, @sec-ch06, @sec-ch07, @sec-ch08 |
+| (b) | Ongoing confidentiality, integrity, availability and resilience | mTLS, X.509/OIDC authentication, RBAC, replica set | @sec-ch03, @sec-ch04, @sec-ch05 |
+| (c) | Ability to restore availability and access in a timely manner after an incident | Replica set, encrypted backups, key-vault backup policy | @sec-ch01-lab, @sec-ch08-shred-lab |
+| (d) | Regular testing, assessment and evaluation of effectiveness | Red Team vs. Blue Team labs, benchmark suite, full simulation | @sec-ch11, @sec-ch15 |
+
+**Arts. 33 and 34: The 72-hour clock.** A personal data breach must be notified to the supervisory authority "without undue delay and, where feasible, not later than 72 hours after having become aware of it" (Art. 33(1)). If the breach is likely to result in a *high risk* to individuals, the data subjects themselves must also be informed (Art. 34(1)). Art. 34(3)(a) makes the encryption investment pay off in law as well as in security. Communication to data subjects is **not required** if the controller had applied measures "that render the personal data unintelligible to any person who is not authorised to access it, such as encryption". This exemption applies only if the keys were not compromised together with the data. A stolen disk snapshot of CSFLE-encrypted documents, with the CMK still safe in the KMS, is a notifiable incident to the authority. It is not a letter to 100,000 policyholders. Art. 33(5) also requires Woodgrove to *document* every breach, which is one more reason the audit trail must be tamper-proof.
+
+**Art. 17: Right to erasure, and its limits.** A data subject can demand erasure "without undue delay" (Art. 17(1)). Art. 17(3)(b) exempts data that must be kept to comply with a legal obligation, such as insurance contract records or anti-money-laundering files with statutory retention periods. Woodgrove therefore erases selectively: it deletes the health questionnaire and marketing data, and it retains the contract skeleton until the retention period expires. Live collections are easy to clean. Immutable backups are not. **Crypto-shredding** (@sec-ch08-shredding) makes every backed-up copy of a subject's ciphertext permanently unreadable by destroying that subject's DEK. Supervisory authorities generally accept this approach when individual deletion from backups is technically infeasible, provided the backups are also put "beyond use" and expire on schedule. Woodgrove documents this reasoning in its records.
+
+**Art. 35: DPIA.** Processing health data *on a large scale* requires a Data Protection Impact Assessment (Art. 35(3)(b)). A database of 100,000 health profiles qualifies, and so does the DPO designation duty in Art. 37(1)(c). The threat model in @sec-ch02 and the measured overhead in @sec-ch11 are the technical annexes of that DPIA.
+
+**Art. 28 and Chapter V: Processors and transfers.** If the cluster runs on MongoDB Atlas or any other cloud, the provider is a processor bound by an Art. 28 contract. If any replica, backup or support access is located outside the EEA, Arts. 44–49 (international transfers) apply. Client-side encryption with EU-held keys is the strongest technical supplementary measure available. A processor that never holds the keys cannot disclose plaintext.
+
+**Art. 83: What failure costs.** Infringements of Art. 32 can draw fines of up to **€10 million or 2% of worldwide annual turnover** (Art. 83(4)). Infringements of the basic principles (Art. 5), the lawful basis for processing (Arts. 6 and 9) or data subjects' rights (Arts. 12–22) can draw up to **€20 million or 4%** (Art. 83(5)), whichever is higher.
+
+### PCI DSS v4.0.1: Protecting the Card Channel {#sec-ch01-pci}
+
+Woodgrove's web portal accepts card payments for one-off premium top-ups. The card itself is processed by a PCI-certified payment gateway, which returns a **token**. MongoDB stores only that token plus the masked PAN for display. This design keeps the database **out** of the Cardholder Data Environment. The scope stays reduced only while no full PAN ever reaches the database, and the following PCI DSS v4.0.1 requirements define both the target state and the controls Woodgrove mirrors for bank data. Since 31 March 2025, the requirements that v4.0 introduced as "future-dated" are mandatory.
+
+| Requirement | What It Demands | How This Book Implements It |
+| :--- | :--- | :--- |
+| **1.3 / 1.4** | Network security controls restrict traffic into and out of the CDE. | `bindIp` on private interfaces, mTLS-only listener (@sec-ch03). |
+| **3.2.1** | Keep account data storage to a minimum; define retention and secure deletion. | Tokens instead of PANs; crypto-shredding for expired data (@sec-ch08). |
+| **3.3.1** | Sensitive authentication data (CVV2, PIN, full track) is **never** stored after authorization, even encrypted. | The data model has no field for it; Pydantic models drop unknown fields by default (or reject them with `extra="forbid"`). |
+| **3.4.1** | PAN is masked when displayed (at most the BIN and the last four digits). | Same pattern as the masked view in @sec-ch05-views. |
+| **3.5.1** | PAN is rendered unreadable wherever it is stored (strong cryptography, truncation, index tokens or keyed hashes). | CSFLE deterministic or random encryption (@sec-ch06). |
+| **3.5.1.2** | **Disk- or partition-level encryption alone is no longer acceptable** for rendering PAN unreadable on non-removable media. | Encryption at Rest (@sec-ch03-ear) is necessary but not sufficient; field-level encryption is mandatory. |
+| **3.6 / 3.7** | Key-management procedures: secure generation, distribution and storage of keys, defined cryptoperiods, retirement, **split knowledge and dual control** for manual key operations. | CMK in KMIP/KMS, DEKs in the key vault, key-custodian role separate from DBAs (@sec-ch05, @sec-ch06). |
+| **4.2.1** | Strong cryptography for account data in transit over open, public networks. | TLS 1.3-only, certificate validation (@sec-ch03). |
+| **6.2.4** | Software engineering techniques prevent common attacks, including injection. | Pydantic validation against NoSQL injection (@sec-ch02-lab2). |
+| **7.2.1 / 7.2.2 / 7.2.5** | Least-privilege access for users **and for application and system accounts**. | Custom roles, revocation of `readWrite` (@sec-ch05-roles). |
+| **7.2.6** | All user access to query repositories of stored cardholder data is restricted; only administrators may query directly. | Applications use views and scoped roles; direct access only via break-glass identity (@sec-ch04-bootstrap). |
+| **8.3.1 / 8.4.2** | Strong authentication; **MFA for all non-console access into the CDE**. | OIDC with IdP-enforced MFA plus device certificate (@sec-ch04-oidc). |
+| **8.6.2** | Passwords for application and system accounts are not hard-coded in scripts or source code. | Passwordless X.509 service identities (@sec-ch04-x509). |
+| **10.2.1.x** | Audit logs capture all individual access to cardholder data, all administrative actions, invalid access attempts, and changes to authentication and privileges. | Targeted audit filter (@sec-ch13-filter). |
+| **10.3.2 / 10.3.3** | Audit logs are protected from modification and promptly backed up to a central, hard-to-alter server. | rsyslog over TLS to SIEM and WORM storage (@sec-ch13-worm). |
+| **10.4.1.1** | Audit log reviews are automated. | Real-time detection engine (@sec-ch14). |
+| **10.5.1** | Audit history retained for at least 12 months, with the most recent three months immediately available. | SIEM hot tier (90 days) plus WORM archive (12+ months). |
+| **11.4 / 11.5** | Regular penetration testing; intrusion and change detection. | Red Team labs and full simulation (@sec-ch15). |
+
+### PSD2 and SEPA: When an IBAN Becomes a Weapon {#sec-ch01-psd2-sepa}
+
+Woodgrove's revenue arrives through **SEPA Direct Debit (SDD)**: monthly premiums and voluntary pension contributions are pulled from policyholders' accounts under signed mandates. Its liabilities leave through **SEPA Credit Transfers**: claim settlements, annuities and pension lump sums. Both flows run on IBANs stored in `payment_methods`. In this domain the most damaging attack is not reading the data but **changing one field**.
+
+Consider the scenario that keeps Woodgrove's fraud team awake. An insider or a compromised microservice replaces the payout IBAN of a retiring policyholder the week before a €180,000 pension lump sum is released. No data leaves the building, so there is no breach of confidentiality. The money still goes to the wrong account, and the integrity breach is discovered only when the real beneficiary calls.
+
+The rules that govern this domain:
+
+- **PSD2 Art. 64 and Arts. 71–73: Consent and unauthorised transactions.** A payment transaction is authorised only if the payer has consented to it. For SDD, the payer's consent is the mandate. If a direct debit is collected without a valid mandate, the payer can claim a refund of the **unauthorised** transaction for up to **13 months** (Art. 71), and the payer's bank must refund it immediately (Art. 73). The bank then recovers the amount from Woodgrove as creditor. Mandate data that has been tampered with or cannot be proven is a direct financial liability.
+- **PSD2 Art. 76–77: The no-questions-asked refund.** Even for authorised SDD Core collections, the payer has an **unconditional refund right for 8 weeks** after the debit. Woodgrove cannot prevent this. It can only keep mandate and collection records accurate enough to distinguish refunds from fraud.
+- **PSD2 Art. 94: Data protection.** Payment service providers may access, process and retain personal data needed for their services only with the user's *explicit consent*. Woodgrove is not a PSP, but its banking partners pass these obligations down by contract, and the GDPR applies to the same data in any case.
+- **PSD2 Arts. 95–96: Operational and security risk; incident reporting.** PSPs must manage operational and security risks and report major incidents to their competent authority. Woodgrove's banks expect their creditors to notify them promptly of any compromise of payment data, so that suspicious collections or payouts can be stopped.
+- **PSD2 Art. 97 and Delegated Regulation (EU) 2018/389: Strong Customer Authentication.** SCA (two independent elements from *knowledge*, *possession* and *inherence*) is mandatory for PSPs when a payer accesses an account online or initiates an electronic payment. Woodgrove applies the same principle internally: changing a payout IBAN in the customer portal requires a step-up authentication, and operators who can edit IBANs in the back office authenticate with OIDC plus MFA plus a device certificate (@sec-ch04-oidc).
+- **SEPA Regulation (EU) No 260/2012: Mandates and IBAN-only.** Art. 5 and the Annex set the technical requirements for SDD and require that mandate data be passed in the payment messages. Art. 9 forbids Woodgrove from refusing a policyholder's IBAN because it belongs to another SEPA country ("IBAN discrimination"). In practice, IBAN validation must use the ISO 13616 check digits and must not use country allow-lists.
+- **EPC SDD Core Rulebook: Mandate obligations.** As creditor, Woodgrove must store each signed mandate, with its **Unique Mandate Reference** and its **SEPA Creditor Identifier**, for the life of the mandate and for the retention period required after cancellation. Woodgrove must also send **pre-notification** of each collection (14 calendar days in advance unless another period is agreed) and treat a mandate as expired after **36 months** without collections. These obligations make the mandate a long-lived, high-integrity record, which is why payment documents are encrypted *and* every change is streamed to the SOC.
+- **Instant Payments Regulation (EU) 2024/886: Verification of Payee.** Since 9 October 2025, euro-area PSPs must check, before executing a credit transfer, whether the payee name matches the IBAN, and must warn the payer when it does not. Woodgrove's banks now return a match, close-match or no-match result on every payout. Woodgrove feeds that result into rule **WG-DET-01** (@sec-ch14-rules): a recent IBAN change followed by a "no match" blocks the payout pending manual re-verification.
+
+::: {.callout-note title="Also on the Horizon: DORA"}
+Since 17 January 2025, the **Digital Operational Resilience Act** (Regulation (EU) 2022/2554) applies directly to insurance undertakings and institutions for occupational retirement provision. Its requirements map onto this book's controls:
+
+- ICT risk management, including protection and prevention measures such as encryption and access control (Arts. 5–15). These are covered in Chapters 3–8.
+- Detection of anomalous activity (Art. 10). This is covered in @sec-ch14.
+- Classification and reporting of major ICT-related incidents (Arts. 17–19).
+- Resilience testing (Arts. 24–27).
+- Management of ICT third-party risk (Arts. 28–30), which brings a managed database service such as MongoDB Atlas into scope.
+:::
+
+### Requirements Traceability Matrix {#sec-ch01-traceability}
+
+The matrix below is the contract between Woodgrove's compliance office and its engineering team. Every chapter that follows closes at least one row.
+
+| Requirement | Source | Database-Level Control | Verified In |
+| :--- | :--- | :--- | :--- |
+| Encrypt PHI and financial data so that DBAs and storage thieves see only ciphertext | GDPR Art. 5(1)(f), 9, 32(1)(a); PCI DSS 3.5.1, 3.5.1.2 | CSFLE, QE, Encryption at Rest | @sec-ch06-verify, @sec-ch07-lab, @sec-ch03-verify |
+| Avoid notifying data subjects after media theft | GDPR Art. 34(3)(a) | Client-side encryption with keys held outside the database | @sec-ch15-killchain |
+| Erase a subject's data, including in backups | GDPR Art. 17, 5(1)(e); PCI DSS 3.2.1 | Per-subject DEK and crypto-shredding | @sec-ch08-shred-lab |
+| Need-to-know access for people and services | GDPR Art. 25, 32(1)(b); PCI DSS 7.2.x | Custom roles, masked views | @sec-ch05-lab |
+| Strong, passwordless and multi-factor authentication | PCI DSS 8.3.1, 8.4.2, 8.6.2; PSD2 Art. 97 (principle) | X.509 for services, OIDC + MFA for humans | @sec-ch04-lab |
+| Protect data in transit | GDPR Art. 32; PCI DSS 4.2.1 | mTLS, TLS 1.3 only | @sec-ch03-pymongo |
+| Prove who accessed or changed what | GDPR Art. 5(2), 30, 33(5); PCI DSS 10.2–10.5 | Targeted audit log, WORM retention | @sec-ch13 |
+| Detect and react to tampering with IBANs and mandates | PSD2 Arts. 71–73, 96; SEPA Regulation Art. 5; Regulation (EU) 2024/886 | Change Streams, automated response, Verification of Payee correlation | @sec-ch14-lab |
+| Detect and contain bulk exfiltration within the 72-hour window | GDPR Art. 33; PCI DSS 10.4.1.1, 11.5 | Audit-log analytics, session revocation | @sec-ch14-lab |
+| Regularly test the effectiveness of controls | GDPR Art. 32(1)(d); PCI DSS 11.4 | Red Team vs. Blue Team simulation, benchmarks | @sec-ch15 |
+
+::: {.callout-warning title="Not Legal Advice"}
+The legal summaries in this book are written for engineers. They are a starting point for discussing requirements with your Data Protection Officer, your Qualified Security Assessor (QSA) and your legal counsel, and they do not replace those discussions. National transpositions of PSD2, Member State rules under GDPR Art. 9(4), and your acquiring bank's PCI program can all add obligations.
+:::
+
+## Target Platform: MongoDB Enterprise Server 9.0 {#sec-ch01-platform}
+
+Every configuration file, command, and code listing in this book targets **MongoDB Enterprise Server 9.0** running on Linux. The following component versions are assumed throughout:
+
+| Component | Version / Requirement | Notes |
+| :--- | :--- | :--- |
+| `mongod` | MongoDB Enterprise Server 9.0.x (Linux x86_64 or arm64) | Encryption at Rest, KMIP, OIDC, LDAP, and auditing are Enterprise-only features. `AES256-GCM` is available only on Linux. |
+| `mongosh` | 2.x | The legacy `mongo` shell is not supported. |
+| PyMongo | A 4.x release listed as compatible with MongoDB 9.0 in the driver compatibility table | Install with `pip install "pymongo[encryption]"` for CSFLE and Queryable Encryption. |
+| Automatic Encryption Shared Library (`crypt_shared`) | 9.0 or later | Required for automatic CSFLE/QE. **`mongocryptd` is deprecated in 9.0**; use the shared library instead. |
+| Python | 3.9+ with Pydantic v2, `email-validator`, `faker`, `cryptography` | |
+
+::: {.callout-important title="9.0 Compatibility Notes Relevant to This Book"}
+- Journaling is always on (since 6.1). The `storage.journal.enabled` option must **not** appear in `mongod.conf`.
+- The `collStats` command is deprecated; use the `$collStats` aggregation stage instead.
+- LDAP authentication and authorization have been deprecated since 8.0 and remain so in 9.0. They still work, but new designs should prefer OIDC or X.509.
+- `mongocryptd` is deprecated in 9.0 in favor of the Automatic Encryption Shared Library.
+- Queryable Encryption `prefix`, `suffix`, and `substring` queries on encrypted strings are GA in 9.0. The 8.2 `*Preview` query types were removed and cannot be used.
+- Audit messages gain a `directRemote` field (`mongo` schema) or `direct_endpoint` field (`OCSF` schema) that records the real TCP peer even behind a PROXY-protocol load balancer.
+:::
+
+::: {.callout-tip title="Reading the Expected Output Blocks"}
+Every `bash` and `mongosh` listing is followed by an **Expected output** block captured from a lab VM. Generated values (UUIDs, IBANs, timestamps, sizes, ciphertext) will differ on your system. On replica sets, `mongosh` also prints `$clusterTime` and `operationTime` fields in command responses; they are omitted here for readability.
+:::
 
 ## MongoDB Internals for Security Engineers {#sec-ch01-internals}
 
 Securing MongoDB Enterprise requires understanding its low-level storage architecture:
 
-- **BSON Storage Engine Dynamics:** Data is stored on disk in Binary JSON (BSON). Standard `ObjectId` values leak metadata via embedded timestamps (first 4 bytes). Monetary precision requires `Decimal128` to eliminate IEEE-754 floating-point rounding errors. Cryptographic payloads leverage `BinData` subtype 6 (Custom/Encrypted BSON).
-- **WiredTiger Engine:** WiredTiger writes raw data pages into `.wt` files. Unless explicitly configured with transparent encryption at rest or application-level field encryption, data resides unencrypted on disk and in memory caches. The Write-Ahead Log (Journal) records raw byte mutations, presenting an exfiltration vector if left unencrypted.
-- **Replica Set Architecture Requirement:** A single-node Replica Set (`rs0`) is mandatory even in lab or development environments. Advanced features such as MongoDB Change Streams (used for fraud detection) and Client-Side Field Level Encryption / Queryable Encryption metadata management rely strictly on the local `oplog.rs` capped collection.
+- **BSON Storage Engine Dynamics:** Data is stored on disk in Binary JSON (BSON). Standard `ObjectId` values leak metadata via embedded timestamps (first 4 bytes). Monetary precision requires `Decimal128` to eliminate IEEE-754 floating-point rounding errors. Cryptographic payloads leverage `BinData` subtype 6 (Encrypted BSON value).
+- **WiredTiger Engine:** WiredTiger writes raw data pages into `.wt` files. Unless explicitly configured with transparent encryption at rest or application-level field encryption, data resides unencrypted on disk and in memory caches. The journal (write-ahead log) records raw byte mutations, presenting an exfiltration vector if left unencrypted.
+- **Replica Set Architecture Requirement:** A single-node Replica Set (`rs0`) is used even in lab environments. Change Streams (used for fraud detection in @sec-ch14) read from the `local.oplog.rs` capped collection, and Queryable Encryption is supported only on replica sets and sharded clusters, never on standalone servers.
 
 ## Security-Oriented Data Modeling {#sec-ch01-modeling}
 
@@ -29,37 +174,74 @@ To balance query performance with regulatory isolation, Woodgrove Insurance segr
 
 | Collection Name | Document Structural Strategy | Data Classification | Regulatory Framework |
 | :--- | :--- | :--- | :--- |
-| `customers` | Embedded identity documents, contact methods, and KYC status. | Confidential (PII) | GDPR Art. 6 |
-| `health_profiles` | Referenced by `customer_id`. Contains medical history, ICD-10 codes, BMI. | Strictly Confidential | GDPR Art. 9 |
-| `payment_methods` | Referenced by `customer_id`. Direct debit SEPA IBANs and payment tokens. | Confidential (Financial) | PCI-DSS / PSD2 |
-| `contracts` | Referenced by `customer_id`. Policy details, coverage limits, TFR allocations. | Confidential (Financial) | IDD / Local Regulations |
+| `customers` | Embedded identity documents, contact methods, and KYC status. | Confidential (PII) | GDPR Arts. 5, 6, 32; AML/KYC retention (Art. 17(3)(b)) |
+| `health_profiles` | Referenced by `customer_id`. Contains medical history, ICD-10 codes, BMI. | Strictly Confidential | GDPR Arts. 9, 22, 35 |
+| `payment_methods` | Referenced by `customer_id`. Direct debit SEPA IBANs, mandate references, and card tokens. | Confidential (Financial) | GDPR; PSD2 / SEPA Regulation / SDD Rulebook; PCI DSS (card tokens only) |
+| `contracts` | Referenced by `customer_id`. Policy details, coverage limits, pension contribution allocations. | Confidential (Financial) | IDD / national insurance law; GDPR Art. 17(3)(b) retention |
 
 ## Lab Setup: MongoDB Enterprise on VM (and Atlas Note) {#sec-ch01-lab}
 
 To inspect raw storage primitives before hardening, we initialize a baseline instance with security features disabled.
 
+> **Scope:** Lab VM only, on the database host, edited as `root` before `mongod` is started for the first time. Never use this file outside an isolated lab network.
+>
+> **Gap exposed:** All of them, on purpose. No network restriction, no authentication, no TLS and no encryption: this is the configuration behind the exposed-database incidents in @sec-ch02. It gives every later chapter a measurable before and after.
+
 `/etc/mongod.conf` (Zero-Security Baseline):
 
 ```yaml
+# ---------------------------------------------------------------------------
+# DELIBERATELY INSECURE BASELINE - lab use only, never in production.
+# No TLS, no authentication, no encryption at rest, listening on all NICs.
+# ---------------------------------------------------------------------------
 storage:
+  # Directory holding the WiredTiger data files (*.wt) and the journal.
   dbPath: /var/lib/mongodb
-  journal:
-    enabled: true
+  # NOTE: do not add "journal.enabled" here. Journaling has been mandatory
+  # since 6.1 and the option is no longer accepted.
   wiredTiger:
     engineConfig:
+      # Cap the WiredTiger cache at 1 GB so the lab VM keeps free RAM.
       cacheSizeGB: 1
-      configString: "block_compressor=none"
+    collectionConfig:
+      # Disable block compression (default: snappy) so that plaintext values
+      # remain greppable in the .wt files for the Red Team lab below.
+      blockCompressor: none
 net:
   port: 27017
+  # 0.0.0.0 = accept connections on every network interface. This exposes the
+  # unauthenticated server to the whole network: exactly the attack surface
+  # that Chapters 2 and 3 exploit and then close.
   bindIp: 0.0.0.0
 replication:
+  # Name of the replica set. Must match the _id passed to rs.initiate().
   replSetName: "rs0"
 ```
 
-Initialize the single-node replica set:
+> **Scope:** Database host, as a sudo-capable operator, once, immediately after the baseline configuration has been written.
+>
+> **Gap addressed:** Change Streams (@sec-ch14) and Queryable Encryption (@sec-ch07) need a replica set. Without one, two of the book's defenses cannot be deployed at all.
+
+Restart the service so the configuration takes effect, then initialize the single-node replica set:
 
 ```bash
-mongosh --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})'
+# Apply the new configuration (systemd unit shipped with the Enterprise packages).
+sudo systemctl restart mongod
+
+# Create replica set "rs0" with a single member. Using 127.0.0.1 as the member
+# host keeps the advertised address consistent with the TLS certificate SAN
+# generated in Chapter 3.
+mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})'
+
+# After a few seconds the node elects itself primary; confirm its state.
+mongosh --quiet --eval 'rs.status().members.map(m => `${m.name} ${m.stateStr}`)'
+```
+
+Expected output:
+
+```text
+{ ok: 1 }
+[ '127.0.0.1:27017 PRIMARY' ]
 ```
 
 ::: {.callout-note title="MongoDB Atlas Equivalent"}
@@ -70,33 +252,47 @@ In managed MongoDB Atlas deployments, single-node clusters are not available for
 
 Pydantic v2 ensures strict type coercion and input validation at the application boundary, neutralizing NoSQL injection patterns before queries touch the PyMongo driver. `populate_by_name=True` enables seamless mapping between Python domain models and obfuscated database fields.
 
+> **Scope:** Application code shared by every Woodgrove Python service: imported at the API boundary, before any data reaches PyMongo.
+>
+> **Gap addressed:** Untyped dictionaries from HTTP requests are the root cause of NoSQL injection. Typed models reject operators such as `{"$ne": ""}` and define the field names that @sec-ch10 later obfuscates.
+
 `models.py`:
 
 ```python
-from decimal import Decimal
-from typing import Optional, List
+# Domain models for the four Woodgrove collections.
+# Requirements: pip install "pydantic>=2" email-validator
+from typing import List
 from pydantic import BaseModel, Field, ConfigDict, EmailStr
 
 class MongoBaseModel(BaseModel):
+    # populate_by_name=True lets code build a model either with the Python
+    # attribute name (id=...) or with the database alias (_id=...). This is the
+    # hook that Chapter 10 uses to map readable names onto obfuscated keys.
+    # arbitrary_types_allowed=True permits BSON types such as ObjectId/Decimal128.
     model_config = ConfigDict(populate_by_name=True, arbitrary_types_allowed=True)
 
 class CustomerDoc(MongoBaseModel):
+    # MongoDB's primary key is "_id"; a leading underscore is private in Pydantic,
+    # so we expose it as "id" and map it with an alias.
     id: str = Field(alias="_id")
-    tax_id: str
+    tax_id: str            # PII - encrypted with CSFLE in Chapter 6
     first_name: str
     last_name: str
-    email: EmailStr
+    email: EmailStr        # Validated syntax: rejects payloads such as {"$ne": ""}
     phone: str
-    annual_income: float
+    annual_income: float   # Financial - Queryable Encryption range field in Chapter 7
 
 class MedicalCondition(BaseModel):
-    icd10_code: str
+    # Embedded sub-document: always read together with the parent profile.
+    icd10_code: str        # e.g. "I10" = essential (primary) hypertension
     diagnosed_date: str
     severity: str
 
 class HealthProfileDoc(MongoBaseModel):
+    # Stored in its own collection (referenced, not embedded) so that GDPR
+    # Art. 9 data can be protected by separate RBAC rules and keys.
     id: str = Field(alias="_id")
-    customer_id: str
+    customer_id: str       # Reference to customers._id
     smoker: bool
     bmi: float
     conditions: List[MedicalCondition]
@@ -104,37 +300,53 @@ class HealthProfileDoc(MongoBaseModel):
 class PaymentMethodDoc(MongoBaseModel):
     id: str = Field(alias="_id")
     customer_id: str
-    iban: str
+    iban: str              # PCI-DSS / PSD2 scope
     bic: str
     bank_name: str
 
 class ContractDoc(MongoBaseModel):
     id: str = Field(alias="_id")
     customer_id: str
-    policy_type: str
+    policy_type: str       # TERM_LIFE | ACCIDENT | PENSION
+    # float is acceptable for a lab; production monetary values should use
+    # decimal.Decimal stored as BSON Decimal128 to avoid rounding errors.
     coverage_amount: float
     monthly_premium: float
 ```
 
+> **Scope:** Lab workstation or database host, run once by the lab operator against the unsecured baseline.
+>
+> **Gap exposed:** Fills the unprotected database with 100,000 realistic profiles, so that the attacks in the next chapters exfiltrate data at real-world scale and the benchmarks in @sec-ch11 measure real costs.
+
 `seed_database.py`:
 
 ```python
+# Populates the baseline (unsecured) cluster with 100,000 synthetic customers
+# and their related health, payment and contract documents.
+# Requirements: pip install pymongo faker
 import uuid
 import random
 from pymongo import MongoClient
 from faker import Faker
 
 fake = Faker()
+
+# No credentials and no TLS: this matches the zero-security baseline.
+# replicaSet=rs0 makes the driver discover the primary through the replica set.
 client = MongoClient("mongodb://localhost:27017/?replicaSet=rs0")
 db = client["woodgrove_insurance"]
 
 def generate_seed_data(batch_size=1000, total=100000):
+    # Four in-memory buffers, flushed every `batch_size` customers so that we
+    # send a few hundred bulk inserts instead of 400,000 single inserts.
     customers, healths, payments, contracts = [], [], [], []
     for i in range(1, total + 1):
+        # Random UUID strings rather than ObjectIds: they do not leak the
+        # creation timestamp (see "BSON Storage Engine Dynamics").
         c_id = str(uuid.uuid4())
         customers.append({
             "_id": c_id,
-            "tax_id": fake.ssn(),
+            "tax_id": fake.ssn(),                  # Format: 123-45-6789
             "first_name": fake.first_name(),
             "last_name": fake.last_name(),
             "email": fake.email(),
@@ -143,9 +355,11 @@ def generate_seed_data(batch_size=1000, total=100000):
         })
         healths.append({
             "_id": str(uuid.uuid4()),
-            "customer_id": c_id,
+            "customer_id": c_id,                   # Reference to the customer
             "smoker": random.choice([True, False]),
             "bmi": round(random.uniform(18.5, 35.0), 1),
+            # Every profile carries the same ICD-10 code so the Red Team grep
+            # at the end of the chapter is guaranteed to find a match.
             "conditions": [{"icd10_code": "I10", "diagnosed_date": "2021-05-10", "severity": "MODERATE"}]
         })
         payments.append({
@@ -163,6 +377,7 @@ def generate_seed_data(batch_size=1000, total=100000):
             "monthly_premium": round(random.uniform(50, 500), 2)
         })
 
+        # Flush the buffers once a full batch has been accumulated.
         if len(customers) >= batch_size:
             db.customers.insert_many(customers)
             db.health_profiles.insert_many(healths)
@@ -170,30 +385,110 @@ def generate_seed_data(batch_size=1000, total=100000):
             db.contracts.insert_many(contracts)
             customers, healths, payments, contracts = [], [], [], []
 
+    # Flush any remainder when `total` is not a multiple of `batch_size`.
+    if customers:
+        db.customers.insert_many(customers)
+        db.health_profiles.insert_many(healths)
+        db.payment_methods.insert_many(payments)
+        db.contracts.insert_many(contracts)
+
 if __name__ == "__main__":
     generate_seed_data()
     print("Database seeding completed.")
 ```
 
+Expected output (after one to two minutes, depending on the VM):
+
+```text
+Database seeding completed.
+```
+
 ## Baseline Verification {#sec-ch01-baseline}
+
+> **Scope:** Any host that can reach port 27017, run by the lab operator right after seeding.
+>
+> **Gap exposed:** Establishes the baseline. The script needs **no credentials**, which already shows that anyone on the network can enumerate the data.
 
 Verify document allocation across collections using `baseline_check.py`:
 
 ```python
+# Prints document count and logical (uncompressed) data size per collection.
+# The deprecated "collStats" command is replaced by the $collStats
+# aggregation stage, which is the supported interface in MongoDB 9.0.
 from pymongo import MongoClient
 
 client = MongoClient("mongodb://localhost:27017/?replicaSet=rs0")
 db = client["woodgrove_insurance"]
 
 for coll in ["customers", "health_profiles", "payment_methods", "contracts"]:
-    stats = db.command("collStats", coll)
+    # $collStats must be the first stage of the pipeline.
+    # storageStats returns the same fields as the old collStats command.
+    stats = next(db[coll].aggregate([{"$collStats": {"storageStats": {}}}]))["storageStats"]
     print(f"Collection: {coll} | Count: {stats['count']} | Size: {stats['size']} bytes")
 ```
 
+Expected output (sizes vary with the random data):
+
+```text
+Collection: customers | Count: 100000 | Size: 21583402 bytes
+Collection: health_profiles | Count: 100000 | Size: 19296871 bytes
+Collection: payment_methods | Count: 100000 | Size: 17402117 bytes
+Collection: contracts | Count: 100000 | Size: 16788950 bytes
+```
+
+> **Scope:** Interactive `mongosh` session from any host that can reach the server.
+>
+> **Gap exposed:** Same as above, from the tool that an insider or attacker would actually use.
+
+The same check from `mongosh`:
+
+```javascript
+// Switch to the application database.
+use woodgrove_insurance;
+
+// countDocuments({}) performs an accurate count (not a metadata estimate).
+["customers", "health_profiles", "payment_methods", "contracts"]
+  .map(c => ({ collection: c, count: db.getCollection(c).countDocuments({}) }));
+```
+
+Expected output:
+
+```text
+switched to db woodgrove_insurance
+[
+  { collection: 'customers', count: 100000 },
+  { collection: 'health_profiles', count: 100000 },
+  { collection: 'payment_methods', count: 100000 },
+  { collection: 'contracts', count: 100000 }
+]
+```
+
 ::: {.callout-warning title="Red Team Verification: Raw Disk Exfiltration"}
+> **Scope:** Database host, as `root`, which simulates an insider with shell access or a thief holding a disk image or snapshot.
+>
+> **Gap exposed:** Shows that without Encryption at Rest the `.wt` files are a readable copy of the database. File-system permissions are the only barrier, and they disappear as soon as the disk leaves the server.
+
 Executing a string search directly against unencrypted WiredTiger database files confirms that PHI and payment data reside in cleartext on disk:
 
 ```bash
-strings /var/lib/mongodb/collection-*.wt | grep -E "I10|MODERATE|[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}" | head -n 5
+# Dirty pages may still be in memory: force a checkpoint to disk first.
+mongosh --quiet --eval 'db.adminCommand({fsync: 1})'
+
+# strings  : extract printable character sequences from the binary .wt files
+# grep -E  : keep lines containing the ICD-10 code, the severity label, or an
+#            IBAN-shaped value (2 letters, 2 digits, 11-30 alphanumerics)
+# head -n 5: show only the first five hits
+sudo strings /var/lib/mongodb/collection-*.wt | grep -E "I10|MODERATE|[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}" | head -n 5
+```
+
+Expected output (values vary). Note that `strings` ignores sequences shorter than four characters by default, so the three-character code `I10` only appears with `strings -n 3`; the severity labels and IBANs are found immediately:
+
+```text
+{ numFiles: 1, ok: 1 }
+MODERATE
+GB82WEST12345698765432
+MODERATE
+DE89370400440532013000
+MODERATE
 ```
 :::

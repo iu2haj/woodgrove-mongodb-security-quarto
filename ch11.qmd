@@ -18,26 +18,45 @@ Performance evaluations were conducted on a dataset of 100,000 documents using a
 
 ## Python Lab: Load Testing Suite {#sec-ch11-lab}
 
+> **Scope:** Dedicated load-generator host on the same network as the database, run once per security profile during capacity planning.
+>
+> **Gap addressed:** Turns "encryption is slow" from opinion into measured data, so that security controls are sized and budgeted rather than switched off under performance pressure.
+
 `benchmark_security.py`:
 
 ```python
+# Measures client-observed read latency percentiles for one security
+# configuration. Run it once per row of the table above, changing only the
+# connection options (or the target collection) between runs.
 import time
 import statistics
 from concurrent.futures import ThreadPoolExecutor
 from pymongo import MongoClient
 
 def execute_read_operation(client):
+    # perf_counter() is a monotonic, high-resolution clock: unaffected by
+    # NTP adjustments, unlike time.time().
     start = time.perf_counter()
     doc = client.woodgrove_insurance.customers.find_one()
-    return (time.perf_counter() - start) * 1000
+    return (time.perf_counter() - start) * 1000   # milliseconds
 
 def run_benchmark_suite(client, iterations=1000, max_workers=8):
+    # Warm-up: open pooled connections, complete TLS handshakes and load the
+    # working set into the WiredTiger cache so they do not skew the results.
+    for _ in range(50):
+        execute_read_operation(client)
+
     latencies = []
+    # A thread pool simulates concurrent application requests; MongoClient is
+    # thread-safe and shares its connection pool between threads.
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = [executor.submit(execute_read_operation, client) for _ in range(iterations)]
         for f in futures:
             latencies.append(f.result())
 
+    # Percentiles by rank on the sorted sample: p95 = value below which 95% of
+    # requests completed. Tail latencies (p95/p99) matter more than averages
+    # for user-facing SLAs.
     latencies.sort()
     p50 = statistics.median(latencies)
     p95 = latencies[int(iterations * 0.95)]
@@ -45,6 +64,7 @@ def run_benchmark_suite(client, iterations=1000, max_workers=8):
     print(f"[*] Results ({iterations} ops): p50 = {p50:.2f}ms | p95 = {p95:.2f}ms | p99 = {p99:.2f}ms")
 
 if __name__ == "__main__":
+    # Configuration under test: mTLS + X.509 + Encryption at Rest.
     c = MongoClient(
         "mongodb://127.0.0.1:27017/?authSource=$external&authMechanism=MONGODB-X509",
         tls=True,
@@ -52,4 +72,10 @@ if __name__ == "__main__":
         tlsCAFile="woodgrove-ca.crt"
     )
     run_benchmark_suite(c)
+```
+
+Expected output (mTLS + Encryption at Rest profile; absolute values depend on hardware):
+
+```text
+[*] Results (1000 ops): p50 = 0.91ms | p95 = 1.38ms | p99 = 2.04ms
 ```

@@ -26,17 +26,62 @@
 
 ## Operational Appendix: Production Checklist for Woodgrove Insurance {#sec-ch15-checklist}
 
-| Security Verification Domain | Mandatory Production Standard | Verification Method | Status |
-| :--- | :--- | :--- | :---: |
-| **Network Security** | TLS 1.3 enforced; `allowConnectionsWithoutCertificates: false`. | `nmap --script ssl-enum-ciphers` | [ ] PASSED |
-| **Identity & Access** | SCRAM disabled; X.509 microservice auth; human OIDC + MFA. | `mongosh` auth test suite | [ ] PASSED |
-| **Least Privilege** | Zero default administrative roles assigned to application accounts. | Audit of `admin.system.users` | [ ] PASSED |
-| **Encryption at Rest** | WiredTiger `AES-256-GCM` enabled via KMIP / Cloud KMS. | `db.serverStatus().storageEngine` | [ ] PASSED |
-| **Application Protection** | CSFLE / QE implemented on PII, PHI, and IBAN fields. | DB document raw inspect | [ ] PASSED |
-| **Crypto-Shredding** | Per-customer DEK architecture configured for GDPR Art. 17. | Key destruction verification test | [ ] PASSED |
-| **Data Obfuscation** | Collection and field name obfuscation mappings deployed. | Static analysis on BSON payloads | [ ] PASSED |
-| **Audit Logging** | Targeted JSON logging active; remote WORM syslog shipping enabled. | Trigger test audit log event | [ ] PASSED |
-| **Threat Detection** | Change Stream and Audit monitoring daemons active with SOC webhook. | Synthetic attack simulation | [ ] PASSED |
+| Security Verification Domain | Mandatory Production Standard | Regulatory Driver | Verification Method | Status |
+| :--- | :--- | :--- | :--- | :---: |
+| **Network Security** | TLS 1.3 only (`disabledProtocols: TLS1_0,TLS1_1,TLS1_2`); `allowConnectionsWithoutCertificates: false`. | GDPR Art. 32(1)(b); PCI DSS 1.3, 4.2.1 | `nmap --script ssl-enum-ciphers` | [ ] PASSED |
+| **Identity & Access** | SCRAM disabled (`authenticationMechanisms: MONGODB-OIDC,MONGODB-X509`); X.509 microservice auth; human OIDC + MFA; no LDAP dependency (deprecated). | PCI DSS 8.3.1, 8.4.2, 8.6.2; PSD2 Art. 97 (principle) | `getParameter` + `mongosh` auth test suite | [ ] PASSED |
+| **Least Privilege** | Zero default administrative roles assigned to application accounts. | GDPR Art. 25; PCI DSS 7.2.1-7.2.6 | Audit of `admin.system.users` | [ ] PASSED |
+| **Encryption at Rest** | WiredTiger `AES256-GCM` enabled via KMIP. | GDPR Art. 32(1)(a); PCI DSS 3.5.1.2 (not sufficient alone) | `getCmdLineOpts` (`parsed.security`) | [ ] PASSED |
+| **Application Protection** | CSFLE / QE implemented on PII, PHI, and IBAN fields; Automatic Encryption Shared Library 9.0+ (no `mongocryptd`). | GDPR Arts. 9, 32(1)(a), 34(3)(a); PCI DSS 3.5.1 | DB document raw inspect | [ ] PASSED |
+| **Crypto-Shredding** | Per-customer DEK architecture configured for GDPR Art. 17. | GDPR Arts. 5(1)(e), 17; PCI DSS 3.2.1 | Key destruction verification test | [ ] PASSED |
+| **Data Obfuscation** | Collection and field name obfuscation mappings deployed. | GDPR Art. 25 (defense in depth) | Static analysis on BSON payloads | [ ] PASSED |
+| **Audit Logging** | Targeted JSON logging active (`auditAuthorizationSuccess` for sensitive namespaces); remote WORM syslog shipping enabled. | GDPR Arts. 5(2), 33(5); PCI DSS 10.2-10.5 | Trigger test audit log event | [ ] PASSED |
+| **Threat Detection** | Change Stream and Audit monitoring daemons active with SOC webhook. | GDPR Art. 33; PCI DSS 10.4.1.1, 11.5; PSD2 Arts. 71-73, 96 | Synthetic attack simulation | [ ] PASSED |
+
+> **Scope:** `mongosh` as the break-glass DBA, before every production release and quarterly for the compliance file.
+>
+> **Gap addressed:** Turns the checklist into evidence. Each row is verified against the running server's real configuration rather than against documentation that may be out of date.
+
+Most of the server-side rows can be verified in one `mongosh` session (authenticated as the break-glass DBA):
+
+```javascript
+// Effective configuration as parsed by mongod at startup.
+const p = db.adminCommand({ getCmdLineOpts: 1 }).parsed;
+
+({
+  // Network Security
+  tlsMode: p.net.tls.mode,
+  disabledProtocols: p.net.tls.disabledProtocols,
+  clientCertRequired: !p.net.tls.allowConnectionsWithoutCertificates,
+  // Encryption at Rest
+  encryptionEnabled: p.security.enableEncryption,
+  cipher: p.security.encryptionCipherMode,
+  // Identity & Access: SCRAM must not be listed
+  authMechanisms: db.adminCommand({ getParameter: 1, authenticationMechanisms: 1 }).authenticationMechanisms,
+  // Audit Logging
+  auditDestination: p.auditLog.destination,
+  // Least Privilege: application users holding built-in broad roles (should be empty)
+  broadRoleUsers: db.getSiblingDB("admin").system.users.find(
+    { "roles.role": { $in: ["root", "readWriteAnyDatabase", "dbOwner", "readWrite"] }, user: { $not: /OU=DBA/ } },
+    { user: 1, _id: 0 }
+  ).toArray()
+});
+```
+
+Expected output:
+
+```text
+{
+  tlsMode: 'requireTLS',
+  disabledProtocols: 'TLS1_0,TLS1_1,TLS1_2',
+  clientCertRequired: true,
+  encryptionEnabled: true,
+  cipher: 'AES256-GCM',
+  authMechanisms: [ 'MONGODB-OIDC', 'MONGODB-X509' ],
+  auditDestination: 'file',
+  broadRoleUsers: []
+}
+```
 
 ## Conclusion {#sec-ch15-conclusion}
 
