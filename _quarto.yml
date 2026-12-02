@@ -5,8 +5,10 @@ project:
 book:
   title: "Hardening MongoDB Enterprise"
   subtitle: "A Practical Guide to Securing an Insurance and Pension Database — Woodgrove Insurance Case Study"
-  author: "Security Engineering & DevSecOps"
+  author: "Marco Barbierato - Senior nTSE (MongoDB Premium Services EMEA)"
   date: "2026-11-30"
+  page-footer:
+    center: "by Marco Barbierato"
   chapters:
     - index.qmd
     - acronyms.qmd
@@ -39,6 +41,10 @@ book:
         - ch15.qmd
   appendices:
     - analytical-index.qmd
+
+language:
+  # Label shown above the author name on the cover/title block (default: "Author").
+  title-block-author-single: "by"
 
 format:
   html:
