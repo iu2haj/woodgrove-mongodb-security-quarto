@@ -1,7 +1,7 @@
 # List of Acronyms {.unnumbered}
 
 | Acronym | Meaning |
-| :--- | :--- |
+|:-----------------------------------|:-----------------------------------|
 | **2FA / MFA** | Two-Factor / Multi-Factor Authentication |
 | **AES-GCM** | Advanced Encryption Standard — Galois/Counter Mode |
 | **AML** | Anti-Money Laundering |
