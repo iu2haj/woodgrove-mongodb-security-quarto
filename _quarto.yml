@@ -1,6 +1,9 @@
 project:
   type: book
   output-dir: _book
+  # Render only the book chapters; keeps notebooks/ and tools/ out of the book.
+  render:
+    - "*.qmd"
 
 book:
   title: "Hardening MongoDB Enterprise"
